@@ -557,6 +557,43 @@ static bool a3xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 	return progress;
 }
 
+/*
+ * MPOS bring-up debug: a3xx registers no IOMMU fault handler, so faults only show an iova.
+ * Name the process whose submit was executing and return -ENOSYS so qcom_iommu also prints
+ * fsr/fsynr (FSYNR0 bit 4 = write).
+ */
+static int a3xx_debug_fault_handler(void *arg, unsigned long iova, int flags, void *data)
+{
+	struct msm_gpu *gpu = arg;
+	struct msm_ringbuffer *ring = gpu->rb[0];
+	struct msm_gem_submit *submit;
+	char comm[TASK_COMM_LEN] = "?";
+	unsigned long irqflags;
+	u32 completed = ring->memptrs->fence;
+	u32 seqno = 0;
+	pid_t pid = 0;
+
+	spin_lock_irqsave(&ring->submit_lock, irqflags);
+	list_for_each_entry(submit, &ring->submits, node) {
+		if (submit->seqno > completed) {
+			struct task_struct *t = get_pid_task(submit->pid, PIDTYPE_PID);
+
+			seqno = submit->seqno;
+			pid = pid_nr(submit->pid);
+			if (t) {
+				strscpy(comm, t->comm, sizeof(comm));
+				put_task_struct(t);
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&ring->submit_lock, irqflags);
+
+	pr_warn_ratelimited("*** a3xx gpu fault: iova=%08lx submit seqno=%u (completed %u) pid=%d comm=%s\n",
+			    iova, seqno, completed, pid, comm);
+	return -ENOSYS;
+}
+
 static struct msm_gpu *a3xx_gpu_init(struct drm_device *dev)
 {
 	struct a3xx_gpu *a3xx_gpu = NULL;
@@ -589,6 +626,8 @@ static struct msm_gpu *a3xx_gpu_init(struct drm_device *dev)
 	ret = adreno_gpu_init(dev, pdev, adreno_gpu, config->info->funcs, 1);
 	if (ret)
 		goto fail;
+
+	msm_mmu_set_fault_handler(to_msm_vm(gpu->vm)->mmu, gpu, a3xx_debug_fault_handler);
 
 	/* if needed, allocate gmem: */
 	if (adreno_is_a330(adreno_gpu) || adreno_is_a305b(adreno_gpu)) {

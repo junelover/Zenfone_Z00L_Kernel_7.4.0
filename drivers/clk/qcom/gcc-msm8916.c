@@ -849,6 +849,8 @@ static struct clk_rcg2 jpeg0_clk_src = {
 
 static const struct freq_tbl ftbl_gcc_camss_mclk0_1_clk[] = {
 	F(9600000, P_XO, 2, 0, 0),
+	/* MPOS: as in the downstream table; e.g. the OV5670 driver only accepts 19.2 MHz */
+	F(19200000, P_XO, 1, 0, 0),
 	F(23880000, P_GPLL0, 1, 2, 67),
 	F(66670000, P_GPLL0, 12, 0, 0),
 	{ }

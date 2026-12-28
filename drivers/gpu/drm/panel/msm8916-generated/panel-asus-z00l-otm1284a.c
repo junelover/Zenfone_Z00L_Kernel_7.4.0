@@ -175,6 +175,12 @@ otm1284a_create_backlight(struct mipi_dsi_device *dsi)
 		.type = BACKLIGHT_RAW,
 		.brightness = 255,
 		.max_brightness = 255,
+		/*
+		 * MPOS: DCS brightness drives the LED PWM, which is ~linear in light output.
+		 * Without this, drm_hwcomposer applies an extra perceptual curve on top of
+		 * Android's slider curve.
+		 */
+		.scale = BACKLIGHT_SCALE_LINEAR,
 	};
 
 	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,

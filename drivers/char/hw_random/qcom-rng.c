@@ -129,8 +129,13 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	return ret;
 }
 
+/*
+ * MPOS: expose the MSM8916 PRNG as /dev/hw_random, as the downstream msm_rng driver did.
+ * Android's prng_seeder needs a hwrng and otherwise logs "Hanging forever because setup
+ * failed" at every boot. Quality stays at QCOM_TRNG_QUALITY's default use in probe.
+ */
 static struct qcom_rng_match_data qcom_prng_match_data = {
-	.hwrng_support = false,
+	.hwrng_support = true,
 };
 
 static struct qcom_rng_match_data qcom_prng_ee_match_data = {

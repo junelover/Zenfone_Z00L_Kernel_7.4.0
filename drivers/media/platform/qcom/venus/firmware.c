@@ -99,7 +99,13 @@ static int venus_load_fw(struct venus_core *core, const char *fwname,
 		return -EINVAL;
 	}
 
-	ret = request_firmware(&mdt, fwname, dev);
+	/*
+	 * MPOS: the firmware lives on the modem partition, which Android mounts a few
+	 * seconds after this module loads. Defer quietly instead of failing the probe.
+	 */
+	ret = firmware_request_nowarn(&mdt, fwname, dev);
+	if (ret == -ENOENT)
+		return -EPROBE_DEFER;
 	if (ret < 0)
 		return ret;
 
@@ -228,6 +234,8 @@ int venus_boot(struct venus_core *core)
 		fwpath = core->res->fwname;
 
 	ret = venus_load_fw(core, fwpath, &mem_phys, &mem_size);
+	if (ret == -EPROBE_DEFER)
+		return ret;
 	if (ret) {
 		dev_err(dev, "fail to load video firmware\n");
 		return -EINVAL;

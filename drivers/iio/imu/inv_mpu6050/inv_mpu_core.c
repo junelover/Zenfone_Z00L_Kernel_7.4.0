@@ -2142,6 +2142,14 @@ static int inv_mpu_resume(struct device *dev)
 		if (result)
 			return result;
 		result = inv_mpu6050_set_power_itg(st, true);
+		if (result) {
+			/*
+			 * MPOS: after VDDIO comes back the MPU-6515 can NACK (-ENXIO) for up to
+			 * its 100 ms start-up time; the 3-5 ms wait above is not always enough.
+			 */
+			msleep(100);
+			result = inv_mpu6050_set_power_itg(st, true);
+		}
 		if (result)
 			return result;
 	}

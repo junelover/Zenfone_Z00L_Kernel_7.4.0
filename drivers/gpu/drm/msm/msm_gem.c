@@ -55,17 +55,37 @@ static void put_iova_spaces(struct drm_gem_object *obj, struct drm_gpuvm *vm,
 static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 {
 	struct msm_context *ctx = file->driver_priv;
+	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct drm_gpuvm *vm = ctx->vm;
 	struct drm_exec exec;
 
 	update_ctx_mem(file, -obj->size);
 	msm_gem_vma_put(obj);
 
 	/*
+	 * MPOS: GPUs without per-process pagetables (a3xx, a4xx) give every context the
+	 * global VM, so a VMA there is shared by every process that has the buffer open.
+	 * Tearing it down on each close unmaps a shared buffer under the other holders,
+	 * which have cached its iova (e.g. SurfaceFlinger compositing an app's buffer): the
+	 * GPU faults or, once the range is reused, reads another buffer's pixels. So keep it
+	 * while other handles exist, and tear it down when the LAST handle goes, whichever
+	 * client closes it. That client may never have created a VM (gralloc's allocator,
+	 * the composer on the KMS node), and the VMA holds a reference to the object: if
+	 * the last close skipped it, the buffer leaked for good (1300+ buffers, ~1 GB of
+	 * shmem after an hour of use).
+	 */
+	if (priv->gpu && priv->gpu->vm && (!vm || vm == priv->gpu->vm)) {
+		if (obj->handle_count > 1)
+			return;
+		vm = priv->gpu->vm;
+	}
+
+	/*
 	 * If VM isn't created yet, nothing to cleanup.  And in fact calling
 	 * put_iova_spaces() with vm=NULL would be bad, in that it will tear-
 	 * down the mappings of shared buffers in other contexts.
 	 */
-	if (!ctx->vm)
+	if (!vm)
 		return;
 
 	/*
@@ -83,8 +103,8 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
 			      MAX_SCHEDULE_TIMEOUT);
 
-	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
-	put_iova_spaces(obj, ctx->vm, true, "close");
+	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+	put_iova_spaces(obj, vm, true, "close");
 	drm_exec_fini(&exec);     /* drop locks */
 }
 

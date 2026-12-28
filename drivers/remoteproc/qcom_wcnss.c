@@ -71,6 +71,7 @@ struct qcom_wcnss {
 	void __iomem *spare_out;
 
 	bool use_48mhz_xo;
+	bool iris_held;	/* MPOS: IRIS clock/supplies kept on while the firmware runs */
 
 	int wdog_irq;
 	int fatal_irq;
@@ -225,6 +226,40 @@ static void wcnss_configure_iris(struct qcom_wcnss *wcnss)
 	msleep(20);
 }
 
+
+/*
+ * MPOS: the WCN3620 5-wire bus (TLMM gpio40..44, function wcss_wlan). Downstream configures
+ * it 6 mA pull-up (as mainline's DT asks), but on the Zenfone 2 Laser the TLMM registers
+ * read back pull-down once the firmware is up, and the radio never receives a frame.
+ * Log the registers around the firmware start and force the pull back to pull-up.
+ */
+#define MPOS_TLMM_BASE		0x01000000
+#define MPOS_TLMM_STRIDE	0x1000
+static bool iris_pin_fix; /* tested 2026-12-15: forcing pull-up did not bring RX back */
+module_param(iris_pin_fix, bool, 0644);
+MODULE_PARM_DESC(iris_pin_fix, "Force pull-up on the WCN 5-wire pins (gpio40-44) after start");
+
+static void mpos_wcnss_pins(struct qcom_wcnss *wcnss, const char *when, bool fix)
+{
+	u32 before[5], after[5];
+	void __iomem *base;
+	int i;
+
+	base = ioremap(MPOS_TLMM_BASE + 40 * MPOS_TLMM_STRIDE, 5 * MPOS_TLMM_STRIDE);
+	if (!base)
+		return;
+	for (i = 0; i < 5; i++) {
+		before[i] = readl(base + i * MPOS_TLMM_STRIDE);
+		if (fix && (before[i] & 3) != 3)
+			writel((before[i] & ~3u) | 3, base + i * MPOS_TLMM_STRIDE);
+		after[i] = readl(base + i * MPOS_TLMM_STRIDE);
+	}
+	iounmap(base);
+	dev_info(wcnss->dev, "5-wire cfg %s: %03x %03x %03x %03x %03x -> %03x %03x %03x %03x %03x\n",
+		 when, before[0], before[1], before[2], before[3], before[4],
+		 after[0], after[1], after[2], after[3], after[4]);
+}
+
 static int wcnss_start(struct rproc *rproc)
 {
 	struct qcom_wcnss *wcnss = rproc->priv;
@@ -254,6 +289,7 @@ static int wcnss_start(struct rproc *rproc)
 	if (ret)
 		goto disable_regulators;
 
+	mpos_wcnss_pins(wcnss, "before boot", false);
 	wcnss_indicate_nv_download(wcnss);
 	wcnss_configure_iris(wcnss);
 
@@ -274,7 +310,18 @@ static int wcnss_start(struct rproc *rproc)
 		goto disable_iris;
 	}
 
+	/*
+	 * MPOS: keep the IRIS RF chip's 19.2 MHz clock (RF_CLK2) and supplies (PA, RFA, XO,
+	 * DIG) on while the firmware runs, as the downstream wcnss_wlan driver does. With
+	 * upstream's "proxy vote" release the Zenfone 2 Laser's WCN3620 firmware (vRhea_GF_1.12)
+	 * kept running but the radio was dead: no DXE RX/TX interrupt ever fired, no scan
+	 * results. Released again in wcnss_stop().
+	 */
+	mpos_wcnss_pins(wcnss, "after boot", iris_pin_fix);
+	wcnss->iris_held = true;
 	ret = 0;
+	/* The Pronto core's own rails go back to the firmware's RPM votes. */
+	goto disable_regulators;
 
 disable_iris:
 	qcom_iris_disable(wcnss->iris);
@@ -314,6 +361,12 @@ static int wcnss_stop(struct rproc *rproc)
 	ret = qcom_pas_shutdown(WCNSS_PAS_ID);
 	if (ret)
 		dev_err(wcnss->dev, "failed to shutdown: %d\n", ret);
+
+	mutex_lock(&wcnss->iris_lock);
+	if (wcnss->iris_held && wcnss->iris)
+		qcom_iris_disable(wcnss->iris);
+	wcnss->iris_held = false;
+	mutex_unlock(&wcnss->iris_lock);
 
 	return ret;
 }
@@ -581,6 +634,12 @@ static int wcnss_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
+	/*
+	 * MPOS: the firmware is on the modem partition, mounted by Android after this module
+	 * loads; init.z00l.remoteproc.sh starts the core then. Auto-boot only failed with
+	 * "Direct firmware load for image/wcnss.mdt failed with error -2".
+	 */
+	rproc->auto_boot = false;
 
 	wcnss = rproc->priv;
 	wcnss->dev = &pdev->dev;

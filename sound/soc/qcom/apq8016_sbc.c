@@ -44,6 +44,18 @@ struct apq8016_sbc_data {
 #define SPKR_CTL_TLMM_WS_EN_SEL_SEC	BIT(18)
 #define DEFAULT_MCLK_RATE		9600000
 #define MI2S_BCLK_RATE			1536000
+/* 48 kHz x 32-bit slots x 2 channels, for the hi-res (24-bit) back end */
+#define MI2S_BCLK_RATE_HIRES		3072000
+
+/*
+ * MPOS: "Hi-res audio". With hires=1 the QDSP6 back ends (MI2S to the PM8916 codec) carry
+ * 24-bit samples (S24_LE, 32-bit I2S slots) instead of 16-bit. Read when a stream starts,
+ * so a change applies from the next stream (MPOS writes it from init on
+ * persist.vendor.mpos.hires).
+ */
+static bool hires;
+module_param(hires, bool, 0644);
+MODULE_PARM_DESC(hires, "Run the QDSP6 MI2S back ends at 24 bit instead of 16");
 
 static struct snd_soc_jack_pin apq8016_sbc_jack_pins[] = {
 	{
@@ -205,7 +217,8 @@ static int msm8916_qdsp6_startup(struct snd_pcm_substream *substream)
 	if (++data->mi2s_clk_count[mi2s] > 1)
 		return 0;
 
-	ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_BIT_CLK, MI2S_BCLK_RATE, 0);
+	ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_BIT_CLK,
+				     READ_ONCE(hires) ? MI2S_BCLK_RATE_HIRES : MI2S_BCLK_RATE, 0);
 	if (ret)
 		dev_err(card->dev, "Failed to enable LPAIF bit clk: %d\n", ret);
 	return ret;
@@ -247,7 +260,10 @@ static int msm8916_qdsp6_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+	snd_mask_none(fmt);
+	/* The QDSP6 AFE rejects 32-bit I2S ports; 24-bit (in 32-bit slots) is accepted. */
+	snd_mask_set_format(fmt, READ_ONCE(hires) ? SNDRV_PCM_FORMAT_S24_LE
+						  : SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
 }

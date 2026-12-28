@@ -515,6 +515,15 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		fdata.buffer_type = HFI_BUFFER_INPUT;
 		fdata.filled_len = vb2_get_plane_payload(vb, 0);
 		fdata.offset = vb->planes[0].data_offset;
+		/*
+		 * MPOS: V4L2 bytesused counts data_offset, HFI filled_len is the
+		 * length after offset. Passing bytesused made the firmware read
+		 * stale bytes past every bitstream buffer queued at an offset
+		 * (Codec2 packs them into one big block): STREAM_CORRUPT and no
+		 * picture until a flush.
+		 */
+		if (fdata.filled_len >= fdata.offset)
+			fdata.filled_len -= fdata.offset;
 
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;

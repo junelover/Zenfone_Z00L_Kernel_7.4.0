@@ -213,6 +213,28 @@ static void mdp5_kms_destroy(struct msm_kms *kms)
 	mdp5_destroy(mdp5_kms);
 }
 
+/*
+ * MPOS: drm_atomic_helper_suspend() saves plane states (which point at their hwpipes) but
+ * not the mdp5 global private state that records hwpipe ownership and SMP blocks. The
+ * suspend's disable-all commit releases every pipe there, so the resumed planes would keep
+ * pipes the global state calls free: the next release WARNs and fails with -EINVAL, and every
+ * later system suspend aborts in msm_kms_pm_prepare(). Drop the stale pipes from the saved
+ * plane states so the resume commit assigns them again through mdp5_pipe_assign().
+ */
+static void mdp5_prepare_resume(struct msm_kms *kms, struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *plane_state;
+	struct drm_plane *plane;
+	int i;
+
+	for_each_new_plane_in_state(state, plane, plane_state, i) {
+		struct mdp5_plane_state *pstate = to_mdp5_plane_state(plane_state);
+
+		pstate->hwpipe = NULL;
+		pstate->r_hwpipe = NULL;
+	}
+}
+
 static const struct mdp_kms_funcs kms_funcs = {
 	.base = {
 		.hw_init         = mdp5_hw_init,
@@ -226,6 +248,7 @@ static const struct mdp_kms_funcs kms_funcs = {
 		.enable_commit   = mdp5_enable_commit,
 		.disable_commit  = mdp5_disable_commit,
 		.prepare_commit  = mdp5_prepare_commit,
+		.prepare_resume  = mdp5_prepare_resume,
 		.wait_flush      = mdp5_wait_flush,
 		.complete_commit = mdp5_complete_commit,
 		.destroy         = mdp5_kms_destroy,

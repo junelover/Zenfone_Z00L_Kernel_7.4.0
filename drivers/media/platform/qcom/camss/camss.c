@@ -4719,7 +4719,13 @@ static int camss_parse_endpoint_node(struct device *dev,
 	for (i = 0; i < lncfg->num_data; i++) {
 		u8 lane = mipi_csi2->data_lanes[i];
 
-		if (lane < lane_base || lane - lane_base >= MSM_CSIPHY_MAX_DATA_LANE) {
+		/*
+		 * MPOS: the legacy 2-phase PHY (msm8916) has five physical lanes, 0..4, with the
+		 * clock on lane 1, so a 4-lane sensor uses data positions 0, 2, 3 and 4 (stock
+		 * lane assign 0x4320). Allow position 4 there.
+		 */
+		if (lane < lane_base || lane - lane_base >=
+		    MSM_CSIPHY_MAX_DATA_LANE + (lane_base ? 0 : 1)) {
 			dev_err(dev, "invalid data-lane %u\n", lane);
 			return -EINVAL;
 		}

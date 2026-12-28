@@ -891,6 +891,17 @@ config VIDEO_T4KA3
 	  To compile this driver as a module, choose M here: the
 	  module will be called t4ka3.
 
+config VIDEO_T4K37
+	tristate "Toshiba T4K37 sensor support"
+	depends on OF && GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Toshiba T4K37 13 MP
+	  camera sensor (rear camera of the ASUS ZenFone 2 Laser).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called t4k37.
+
 config VIDEO_VD55G1
 	tristate "ST VD55G1 sensor support"
 	select V4L2_CCI_I2C

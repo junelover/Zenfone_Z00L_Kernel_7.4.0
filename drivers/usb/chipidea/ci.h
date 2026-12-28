@@ -237,6 +237,7 @@ struct ci_hdrc {
 	struct usb_gadget		gadget;
 	struct usb_gadget_driver	*driver;
 	enum usb_device_state		resume_state;
+	struct wakeup_source		*host_ws;
 	unsigned			hw_ep_max;
 	struct ci_hw_ep			ci_hw_ep[ENDPT_MAX];
 	u32				ep0_dir;

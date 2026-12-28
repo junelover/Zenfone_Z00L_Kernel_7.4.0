@@ -626,13 +626,19 @@ out:
 	return ret;
 }
 
+/* MPOS: let mac80211 drive scans even when the firmware offers scan offload. */
+static bool sw_scan;
+module_param(sw_scan, bool, 0644);
+MODULE_PARM_DESC(sw_scan, "Use mac80211 software scanning instead of firmware scan offload");
+
 static int wcn36xx_hw_scan(struct ieee80211_hw *hw,
 			   struct ieee80211_vif *vif,
 			   struct ieee80211_scan_request *hw_req)
 {
 	struct wcn36xx *wcn = hw->priv;
 
-	if (!wcn36xx_firmware_get_feat_caps(wcn->fw_feat_caps, SCAN_OFFLOAD)) {
+	if (sw_scan ||
+	    !wcn36xx_firmware_get_feat_caps(wcn->fw_feat_caps, SCAN_OFFLOAD)) {
 		/* fallback to mac80211 software scan */
 		return 1;
 	}

@@ -25,6 +25,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/thermal.h>
+#include <linux/workqueue.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -585,6 +586,8 @@ struct tsens_priv {
 
 	/* lock for upper/lower threshold interrupts */
 	spinlock_t			ul_lock;
+	/* MPOS: re-arms up/low interrupts masked while still violated (storm guard) */
+	struct delayed_work		rearm_work;
 
 	struct regmap_field		*rf[MAX_REGFIELDS];
 	struct tsens_context		ctx;

@@ -358,6 +358,9 @@ void msm_kms_pm_complete(struct device *dev)
 	if (!priv || !priv->kms)
 		return;
 
+	if (priv->kms->funcs->prepare_resume && ddev->mode_config.suspend_state)
+		priv->kms->funcs->prepare_resume(priv->kms, ddev->mode_config.suspend_state);
+
 	drm_mode_config_helper_resume(ddev);
 }
 

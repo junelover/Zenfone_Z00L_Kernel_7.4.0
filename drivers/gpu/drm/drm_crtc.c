@@ -158,7 +158,15 @@ static const struct dma_fence_ops drm_crtc_fence_ops;
 
 static struct drm_crtc *fence_to_crtc(struct dma_fence *fence)
 {
-	BUG_ON(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops);
+	const struct dma_fence_ops *ops = rcu_access_pointer(fence->ops);
+
+	/*
+	 * MPOS: signalling clears fence->ops (no release/wait callbacks), and that can race
+	 * with dma_fence_driver_name()/timeline_name(), which check the signaled bit and then
+	 * call in here. A NULL ops is therefore legal; the CRTC behind extern_lock outlives
+	 * the fence. The old BUG_ON() panicked the phone from SYNC_IOC_FILE_INFO (HWUI).
+	 */
+	WARN_ON_ONCE(ops && ops != &drm_crtc_fence_ops);
 	return container_of(fence->extern_lock, struct drm_crtc, fence_lock);
 }
 

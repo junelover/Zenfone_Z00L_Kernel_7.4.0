@@ -322,6 +322,8 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		pixmp->ycbcr_enc = inst->ycbcr_enc;
 		pixmp->quantization = inst->quantization;
 		pixmp->xfer_func = inst->xfer_func;
+		/* The size set by S_FMT: queue_setup sizes the buffers by it. */
+		pixmp->plane_fmt[0].sizeimage = inst->output_buf_size;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		pixmp->width = inst->out_width;
 		pixmp->height = inst->out_height;
@@ -723,13 +725,18 @@ static int venc_set_properties(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
+		/*
+		 * HFI 1xx (msm8916) has no command for the 8x8 transform: the
+		 * packet builder refuses it, and with it every H.264 session.
+		 */
 		ptype = HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8;
 		h264_transform.enable_type = 0;
 		if (ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH ||
 		    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
 			h264_transform.enable_type = ctr->h264_8x8_transform;
 
-		ret = hfi_session_set_property(inst, ptype, &h264_transform);
+		ret = IS_V1(inst->core) ? 0 :
+			hfi_session_set_property(inst, ptype, &h264_transform);
 		if (ret)
 			return ret;
 
@@ -1336,13 +1343,26 @@ static void venc_vb2_buf_queue(struct vb2_buffer *vb)
 	mutex_unlock(&inst->lock);
 }
 
+/*
+ * The core suspends two seconds after the last frame. It has to be awake for
+ * the commands that end the session, or each of them waits for its timeout.
+ */
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+
+	venc_pm_get(inst);
+	venus_helper_vb2_stop_streaming(q);
+	venc_pm_put(inst, false);
+}
+
 static const struct vb2_ops venc_vb2_ops = {
 	.queue_setup = venc_queue_setup,
 	.buf_init = venc_buf_init,
 	.buf_cleanup = venc_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 

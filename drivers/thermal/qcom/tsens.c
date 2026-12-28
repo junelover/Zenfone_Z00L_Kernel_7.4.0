@@ -696,6 +696,27 @@ static irqreturn_t tsens_critical_irq_thread(int irq, void *data)
  *
  * Return: IRQ_HANDLED
  */
+/* MPOS: see tsens_irq_thread: re-enable masked up/low interrupts, then re-evaluate. */
+static void tsens_rearm_work(struct work_struct *work)
+{
+	struct tsens_priv *priv = container_of(to_delayed_work(work),
+					       struct tsens_priv, rearm_work);
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < priv->num_sensors; i++) {
+		const struct tsens_sensor *s = &priv->sensor[i];
+
+		if (!s->tzd)
+			continue;
+		spin_lock_irqsave(&priv->ul_lock, flags);
+		tsens_set_interrupt(priv, s->hw_id, UPPER, true);
+		tsens_set_interrupt(priv, s->hw_id, LOWER, true);
+		spin_unlock_irqrestore(&priv->ul_lock, flags);
+		thermal_zone_device_update(s->tzd, THERMAL_EVENT_UNSPECIFIED);
+	}
+}
+
 static irqreturn_t tsens_irq_thread(int irq, void *data)
 {
 	struct tsens_priv *priv = data;
@@ -712,6 +733,26 @@ static irqreturn_t tsens_irq_thread(int irq, void *data)
 			continue;
 
 		thermal_zone_device_update(s->tzd, THERMAL_EVENT_UNSPECIFIED);
+
+		/*
+		 * MPOS: v0.1 compares the live temperature, so the level interrupt stays asserted
+		 * while it sits just past a threshold. If the update left the thresholds as they
+		 * were (the core saw no window change, e.g. hw/mC rounding at the trip), it would
+		 * fire again at once, endlessly (millions of times on Z00L near 75 C). Mask the
+		 * violated side and re-arm it a second later.
+		 */
+		if (tsens_version(priv) >= VER_0_1 &&
+		    tsens_threshold_violated(priv, hw_id, &d)) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&priv->ul_lock, flags);
+			if (d.up_viol)
+				tsens_set_interrupt(priv, hw_id, UPPER, false);
+			if (d.low_viol)
+				tsens_set_interrupt(priv, hw_id, LOWER, false);
+			spin_unlock_irqrestore(&priv->ul_lock, flags);
+			mod_delayed_work(system_freezable_wq, &priv->rearm_work, HZ);
+		}
 
 		if (tsens_version(priv) < VER_0_1) {
 			/* Constraint: There is only 1 interrupt control register for all
@@ -1335,6 +1376,8 @@ static int tsens_register(struct tsens_priv *priv)
 {
 	int i, ret;
 	struct thermal_zone_device *tzd;
+
+	INIT_DELAYED_WORK(&priv->rearm_work, tsens_rearm_work);
 
 	for (i = 0;  i < priv->num_sensors; i++) {
 		priv->sensor[i].priv = priv;

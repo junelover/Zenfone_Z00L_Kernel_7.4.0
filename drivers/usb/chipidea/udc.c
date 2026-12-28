@@ -16,6 +16,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -1022,6 +1023,7 @@ static int _gadget_stop_activity(struct usb_gadget *gadget)
 	ci->gadget.speed = USB_SPEED_UNKNOWN;
 	ci->remote_wakeup = 0;
 	ci->suspended = 0;
+	__pm_relax(ci->host_ws);
 	spin_unlock_irqrestore(&ci->lock, flags);
 
 	return 0;
@@ -2240,6 +2242,12 @@ static irqreturn_t udc_irq(struct ci_hdrc *ci)
 			isr_reset_handler(ci);
 
 		if (USBi_PCI & intr) {
+			/*
+			 * A host is talking to us: system sleep would cut the
+			 * link. Chargers never get here, and a sleeping host
+			 * or an unplugged cable ends it (USBi_SLI).
+			 */
+			__pm_stay_awake(ci->host_ws);
 			ci->gadget.speed = hw_port_is_high_speed(ci) ?
 				USB_SPEED_HIGH : USB_SPEED_FULL;
 			if (ci->usb_phy)
@@ -2262,6 +2270,7 @@ static irqreturn_t udc_irq(struct ci_hdrc *ci)
 
 		if ((USBi_SLI & intr) && !(ci->suspended)) {
 			ci->suspended = 1;
+			__pm_relax(ci->host_ws);
 			ci->resume_state = ci->gadget.state;
 			if (ci->gadget.speed != USB_SPEED_UNKNOWN &&
 			    ci->driver->suspend) {
@@ -2335,14 +2344,19 @@ static int udc_start(struct ci_hdrc *ci)
 		pinctrl_select_state(ci->platdata->pctl,
 				     ci->platdata->pins_device);
 
+	/* Optional: the pm calls accept NULL. */
+	ci->host_ws = wakeup_source_register(dev, "usb-host");
+
 	retval = usb_add_gadget_udc(dev, &ci->gadget);
 	if (retval)
-		goto destroy_eps;
+		goto unregister_ws;
 
 	ci_udc_enable_vbus_irq(ci, true);
 	return retval;
 
-destroy_eps:
+unregister_ws:
+	wakeup_source_unregister(ci->host_ws);
+	ci->host_ws = NULL;
 	destroy_eps(ci);
 free_pools:
 	dma_pool_destroy(ci->td_pool);
@@ -2360,6 +2374,8 @@ static void udc_stop(struct ci_hdrc *ci)
 	ci_udc_enable_vbus_irq(ci, false);
 	usb_del_gadget_udc(&ci->gadget);
 	ci->vbus_active = 0;
+	wakeup_source_unregister(ci->host_ws);
+	ci->host_ws = NULL;
 
 	destroy_eps(ci);
 

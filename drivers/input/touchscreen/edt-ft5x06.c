@@ -31,6 +31,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <drm/drm_panel.h>
 
 #include <linux/unaligned.h>
 
@@ -105,6 +106,8 @@ struct edt_reg_addr {
 	int reg_num_y;
 };
 
+#define EDT_MAX_VKEYS 4
+
 struct edt_ft5x06_ts_data {
 	struct i2c_client *client;
 	struct input_dev *input;
@@ -146,7 +149,34 @@ struct edt_ft5x06_ts_data {
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
+
+	/*
+	 * MPOS: capacitive keys below the display. A contact that starts at
+	 * y >= vkey_y_min becomes a key press of the nearest key (by x).
+	 */
+	int num_vkeys;
+	u32 vkey_codes[EDT_MAX_VKEYS];
+	u32 vkey_x[EDT_MAX_VKEYS];
+	u32 vkey_y_min;
+	s8 slot_vkey[16];	/* -1 none, -2 touch, >= 0 key */
+
+	/*
+	 * MPOS: double-tap to wake. With wakeup_gesture set, the controller is
+	 * put in FocalTech gesture mode (as the stock ftxxxx_ts driver did)
+	 * while the panel is off; a double tap then reports KEY_WAKEUP.
+	 */
+	struct drm_panel_follower follower;
+	bool follower_added;
+	bool wakeup_gesture;	/* the user's setting */
+	bool gesture_active;	/* controller is in gesture mode now */
+	bool panel_off;
 };
+
+#define FTS_REG_GESTURE_EN	0xd0
+#define FTS_REG_GESTURE_MASK	0xd1
+#define FTS_REG_GESTURE_ID	0xd3
+#define FTS_GESTURE_DCLICK_EN	0x10
+#define FTS_GESTURE_DCLICK	0x24
 
 struct edt_i2c_chip_data {
 	int  max_support_points;
@@ -303,6 +333,22 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	int i, type, x, y, id;
 	int error;
 
+	if (READ_ONCE(tsdata->gesture_active)) {
+		unsigned int en = 0, gid = 0;
+
+		if (!regmap_read(tsdata->regmap, FTS_REG_GESTURE_EN, &en) &&
+		    en == 1 &&
+		    !regmap_read(tsdata->regmap, FTS_REG_GESTURE_ID, &gid) &&
+		    gid == FTS_GESTURE_DCLICK) {
+			pm_wakeup_event(dev, 500);
+			input_report_key(tsdata->input, KEY_WAKEUP, 1);
+			input_sync(tsdata->input);
+			input_report_key(tsdata->input, KEY_WAKEUP, 0);
+			input_sync(tsdata->input);
+		}
+		return IRQ_HANDLED;
+	}
+
 	memset(rdbuf, 0, sizeof(rdbuf));
 	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
 				 tsdata->tdata_len);
@@ -333,6 +379,40 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 		id = (buf[2] >> 4) & 0x0f;
 		if (id >= tsdata->max_support_points)
 			continue;
+
+		if (tsdata->num_vkeys) {
+			bool down = type != TOUCH_EVENT_UP;
+			s8 *st = &tsdata->slot_vkey[id];
+
+			if (down && *st == -1) {
+				if (y >= tsdata->vkey_y_min) {
+					int k, best = 0;
+
+					for (k = 1; k < tsdata->num_vkeys; k++)
+						if (abs(x - (int)tsdata->vkey_x[k]) <
+						    abs(x - (int)tsdata->vkey_x[best]))
+							best = k;
+					*st = best;
+					input_report_key(tsdata->input,
+							 tsdata->vkey_codes[best], 1);
+				} else {
+					*st = -2;
+				}
+			}
+			if (*st >= 0) {
+				if (!down) {
+					input_report_key(tsdata->input,
+							 tsdata->vkey_codes[*st], 0);
+					*st = -1;
+				}
+				continue;
+			}
+			if (!down)
+				*st = -1;
+			/* a touch that slides into the key area stays on screen */
+			if (y >= tsdata->vkey_y_min)
+				y = tsdata->vkey_y_min - 1;
+		}
 
 		input_mt_slot(tsdata->input, id);
 		if (input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER,
@@ -554,7 +634,118 @@ static ssize_t crc_errors_show(struct device *dev,
 
 static DEVICE_ATTR_RO(crc_errors);
 
+/* MPOS: double-tap to wake. Called with tsdata->mutex held. */
+static void edt_ft5x06_gesture_enter(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	int i;
+
+	if (tsdata->gesture_active || !tsdata->wakeup_gesture ||
+	    !tsdata->panel_off || tsdata->factory_mode)
+		return;
+	if (regmap_write(tsdata->regmap, FTS_REG_GESTURE_EN, 1) ||
+	    regmap_write(tsdata->regmap, FTS_REG_GESTURE_MASK,
+			 FTS_GESTURE_DCLICK_EN)) {
+		dev_warn(dev, "failed to enter gesture mode\n");
+		return;
+	}
+	/* Lift any finger still down, or the screen wakes to a stuck touch. */
+	for (i = 0; i < tsdata->max_support_points; i++) {
+		input_mt_slot(tsdata->input, i);
+		input_mt_report_slot_inactive(tsdata->input);
+	}
+	for (i = 0; i < tsdata->num_vkeys; i++)
+		input_report_key(tsdata->input, tsdata->vkey_codes[i], 0);
+	memset(tsdata->slot_vkey, -1, sizeof(tsdata->slot_vkey));
+	input_mt_report_pointer_emulation(tsdata->input, true);
+	input_sync(tsdata->input);
+	WRITE_ONCE(tsdata->gesture_active, true);
+	enable_irq_wake(tsdata->client->irq);
+}
+
+static void edt_ft5x06_gesture_exit(struct edt_ft5x06_ts_data *tsdata)
+{
+	if (!tsdata->gesture_active)
+		return;
+	disable_irq_wake(tsdata->client->irq);
+	WRITE_ONCE(tsdata->gesture_active, false);
+	if (regmap_write(tsdata->regmap, FTS_REG_GESTURE_EN, 0))
+		dev_warn(&tsdata->client->dev, "failed to leave gesture mode\n");
+}
+
+static int edt_ft5x06_panel_disabling(struct drm_panel_follower *f)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(f, struct edt_ft5x06_ts_data, follower);
+
+	mutex_lock(&tsdata->mutex);
+	tsdata->panel_off = true;
+	edt_ft5x06_gesture_enter(tsdata);
+	mutex_unlock(&tsdata->mutex);
+	return 0;
+}
+
+static int edt_ft5x06_panel_enabled(struct drm_panel_follower *f)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(f, struct edt_ft5x06_ts_data, follower);
+
+	mutex_lock(&tsdata->mutex);
+	tsdata->panel_off = false;
+	edt_ft5x06_gesture_exit(tsdata);
+	mutex_unlock(&tsdata->mutex);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs edt_ft5x06_follower_funcs = {
+	.panel_disabling = edt_ft5x06_panel_disabling,
+	.panel_enabled = edt_ft5x06_panel_enabled,
+};
+
+static ssize_t wakeup_gesture_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", tsdata->wakeup_gesture);
+}
+
+static ssize_t wakeup_gesture_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	struct edt_ft5x06_ts_data *tsdata = dev_get_drvdata(dev);
+	bool on;
+	int error;
+
+	error = kstrtobool(buf, &on);
+	if (error)
+		return error;
+
+	/* Follow the panel only once asked: a missing panel must not stop touch. */
+	if (on && !tsdata->follower_added) {
+		tsdata->follower.funcs = &edt_ft5x06_follower_funcs;
+		error = drm_panel_add_follower(dev, &tsdata->follower);
+		if (error) {
+			dev_warn(dev, "no panel to follow: %d\n", error);
+			return error;
+		}
+		tsdata->follower_added = true;
+	}
+
+	mutex_lock(&tsdata->mutex);
+	tsdata->wakeup_gesture = on;
+	if (on)
+		edt_ft5x06_gesture_enter(tsdata);
+	else
+		edt_ft5x06_gesture_exit(tsdata);
+	mutex_unlock(&tsdata->mutex);
+	return count;
+}
+static DEVICE_ATTR_RW(wakeup_gesture);
+
 static struct attribute *edt_ft5x06_attrs[] = {
+	&dev_attr_wakeup_gesture.attr,
 	&edt_ft5x06_attr_gain.dattr.attr,
 	&edt_ft5x06_attr_offset.dattr.attr,
 	&edt_ft5x06_attr_offset_x.dattr.attr,
@@ -1300,6 +1491,28 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 
 	touchscreen_parse_properties(input, true, &tsdata->prop);
 
+	{
+		int n = device_property_count_u32(&client->dev, "linux,keycodes");
+
+		if (n > 0 && n <= EDT_MAX_VKEYS &&
+		    !device_property_read_u32_array(&client->dev, "linux,keycodes",
+						    tsdata->vkey_codes, n) &&
+		    !device_property_read_u32_array(&client->dev, "mpos,vkey-x",
+						    tsdata->vkey_x, n) &&
+		    !device_property_read_u32(&client->dev, "mpos,vkey-y-min",
+					      &tsdata->vkey_y_min)) {
+			int k;
+
+			tsdata->num_vkeys = n;
+			for (k = 0; k < n; k++)
+				input_set_capability(input, EV_KEY,
+						     tsdata->vkey_codes[k]);
+			memset(tsdata->slot_vkey, -1, sizeof(tsdata->slot_vkey));
+		}
+	}
+
+	input_set_capability(input, EV_KEY, KEY_WAKEUP);
+
 	error = input_mt_init_slots(input, tsdata->max_support_points,
 				    INPUT_MT_DIRECT);
 	if (error) {
@@ -1339,6 +1552,8 @@ static void edt_ft5x06_ts_remove(struct i2c_client *client)
 {
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 
+	if (tsdata->follower_added)
+		drm_panel_remove_follower(&tsdata->follower);
 	edt_ft5x06_ts_teardown_debugfs(tsdata);
 }
 
@@ -1348,6 +1563,16 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
 	int ret;
+
+	/*
+	 * MPOS: in gesture mode the controller stays powered and its IRQ is a
+	 * wakeup source. Hold the handler off until we resume (after the I2C
+	 * bus), so the double tap that woke us is read, not lost.
+	 */
+	if (READ_ONCE(tsdata->gesture_active)) {
+		disable_irq(tsdata->client->irq);
+		return 0;
+	}
 
 	if (device_may_wakeup(dev))
 		return 0;
@@ -1390,6 +1615,11 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	int ret = 0;
+
+	if (READ_ONCE(tsdata->gesture_active)) {
+		enable_irq(tsdata->client->irq);
+		return 0;
+	}
 
 	if (device_may_wakeup(dev))
 		return 0;

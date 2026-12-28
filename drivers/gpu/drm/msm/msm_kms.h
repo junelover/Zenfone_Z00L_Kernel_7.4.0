@@ -74,6 +74,13 @@ struct msm_kms_funcs {
 	 */
 	void (*prepare_commit)(struct msm_kms *kms, struct drm_atomic_commit *state);
 
+	/*
+	 * MPOS: called on the saved suspend state just before it is committed on resume, so
+	 * the backend can drop hardware resources whose bookkeeping lives in private objects
+	 * (not saved by drm_atomic_helper_suspend()). Optional.
+	 */
+	void (*prepare_resume)(struct msm_kms *kms, struct drm_atomic_commit *state);
+
 	/**
 	 * Flush an atomic commit.  This is called after the hardware
 	 * updates have already been pushed down to effected planes/

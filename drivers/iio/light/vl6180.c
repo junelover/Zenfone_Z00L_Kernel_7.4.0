@@ -42,6 +42,12 @@
 #define VL6180_HOLD 0x017
 #define VL6180_RANGE_START 0x018
 #define VL6180_RANGE_INTER_MEAS_TIME 0x01b
+#define VL6180_RANGE_MAX_CONVERGENCE 0x01c
+#define VL6180_RANGE_OFFSET 0x024
+#define VL6180_RANGE_VHV_RECALIBRATE 0x02e
+#define VL6180_RANGE_VHV_REPEAT_RATE 0x031
+#define VL6180_RANGE_SCALER 0x096
+#define VL6180_RANGE_AVG_PERIOD 0x10a
 #define VL6180_ALS_START 0x038
 #define VL6180_ALS_INTER_MEAS_TIME 0x03e
 #define VL6180_ALS_GAIN 0x03f
@@ -85,6 +91,34 @@
 #define VL6180_ALS_GAIN_10 0x41
 #define VL6180_ALS_GAIN_20 0x40
 #define VL6180_ALS_GAIN_40 0x47
+
+/*
+ * Range scaler 84 makes one count 3 mm (253: 1 mm), so that the 8 bit result reaches beyond
+ * 0.2 m. The part's own offset is stored in mm and has to be scaled along.
+ */
+#define VL6180_RANGE_SCALER_3MM 84
+#define VL6180_RANGE_MM_PER_COUNT 3
+
+/*
+ * Settings the maker requires after every reset (ST AN4545, "SR03"). Without them the range
+ * result sticks at a few mm or jumps to a wrong distance.
+ */
+static const struct {
+	u16 reg;
+	u8 val;
+} vl6180_sr03_settings[] = {
+	{ 0x207, 0x01 }, { 0x208, 0x01 }, { 0x0e3, 0x00 }, { 0x0e4, 0x04 },
+	{ 0x0e5, 0x02 }, { 0x0e6, 0x01 }, { 0x0e7, 0x03 }, { 0x0f5, 0x02 },
+	{ 0x0d9, 0x05 }, { 0x0db, 0xce }, { 0x0dc, 0x03 }, { 0x0dd, 0xf8 },
+	{ 0x09f, 0x00 }, { 0x0a3, 0x3c }, { 0x0b7, 0x00 }, { 0x0bb, 0x3c },
+	{ 0x0b2, 0x09 }, { 0x0ca, 0x09 }, { 0x198, 0x01 }, { 0x1b0, 0x17 },
+	{ 0x1ad, 0x00 }, { 0x0ff, 0x05 }, { 0x100, 0x05 }, { 0x199, 0x05 },
+	{ 0x1a6, 0x1b }, { 0x1ac, 0x3e }, { 0x1a7, 0x1f }, { 0x030, 0x00 },
+	{ VL6180_RANGE_MAX_CONVERGENCE, 0x3f },	/* 63 ms, the most: for far and dark things */
+	{ VL6180_RANGE_AVG_PERIOD, 0x30 },
+	{ VL6180_RANGE_VHV_REPEAT_RATE, 0xff },
+	{ VL6180_RANGE_VHV_RECALIBRATE, 0x01 },
+};
 
 struct vl6180_data {
 	struct i2c_client *client;
@@ -360,8 +394,8 @@ static int vl6180_read_raw(struct iio_dev *indio_dev,
 			return IIO_VAL_FRACTIONAL;
 
 		case IIO_DISTANCE:
-			*val = 0; /* sensor reports mm, scale to meter */
-			*val2 = 1000;
+			*val = 0; /* scale to meter */
+			*val2 = VL6180_RANGE_MM_PER_COUNT * 1000;
 			break;
 		default:
 			return -EINVAL;
@@ -616,6 +650,35 @@ static const struct iio_trigger_ops vl6180_trigger_ops = {
 	.validate_device = iio_trigger_validate_own_device,
 };
 
+static int vl6180_init_range(struct i2c_client *client)
+{
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(vl6180_sr03_settings); i++) {
+		ret = vl6180_write_byte(client, vl6180_sr03_settings[i].reg,
+					vl6180_sr03_settings[i].val);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = vl6180_read_word(client, VL6180_RANGE_SCALER);
+	if (ret < 0)
+		return ret;
+	if (ret == VL6180_RANGE_SCALER_3MM)
+		return 0; /* not reset since: the offset is scaled already */
+
+	ret = vl6180_read_byte(client, VL6180_RANGE_OFFSET);
+	if (ret < 0)
+		return ret;
+	ret = vl6180_write_byte(client, VL6180_RANGE_OFFSET,
+				(s8)ret / VL6180_RANGE_MM_PER_COUNT);
+	if (ret < 0)
+		return ret;
+
+	return vl6180_write_word(client, VL6180_RANGE_SCALER,
+				 VL6180_RANGE_SCALER_3MM);
+}
+
 static int vl6180_init(struct vl6180_data *data, struct iio_dev *indio_dev)
 {
 	struct i2c_client *client = data->client;
@@ -629,6 +692,10 @@ static int vl6180_init(struct vl6180_data *data, struct iio_dev *indio_dev)
 		dev_err(&client->dev, "invalid model ID %02x\n", ret);
 		return -ENODEV;
 	}
+
+	ret = vl6180_init_range(client);
+	if (ret < 0)
+		return ret;
 
 	ret = vl6180_hold(data, true);
 	if (ret < 0)

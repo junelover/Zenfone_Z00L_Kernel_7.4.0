@@ -2181,7 +2181,15 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	/*
+	 * MPOS: only set the link clock rates when the link is not already running.
+	 * While video is streaming the byte/pixel clocks are already at these rates;
+	 * re-setting them (OPP + clk_set_rate on the DSI PLL outputs) for every command made
+	 * the panel lose sync (flicker, garbage/inverted colours) each time the brightness
+	 * slider sent a DCS brightness write.
+	 */
+	if (!msm_host->power_on)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */

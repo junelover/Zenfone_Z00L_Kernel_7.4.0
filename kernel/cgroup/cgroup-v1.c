@@ -2,6 +2,7 @@
 #include "cgroup-internal.h"
 
 #include <linux/ctype.h>
+#include <linux/security.h>
 #include <linux/umh.h>
 #include <linux/sort.h>
 #include <linux/delay.h>
@@ -521,9 +522,15 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 	 */
 	cred = of->file->f_cred;
 	tcred = get_task_cred(task);
+	/*
+	 * MPOS: like Android common kernels, also let CAP_SYS_NICE holders (system_server)
+	 * move other users' tasks; otherwise Android's cpuset/cpuctl foreground/background/
+	 * top-app placement fails with EACCES for every app thread.
+	 */
 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 	    !uid_eq(cred->euid, tcred->uid) &&
-	    !uid_eq(cred->euid, tcred->suid))
+	    !uid_eq(cred->euid, tcred->suid) &&
+	    security_capable(cred, tcred->user_ns, CAP_SYS_NICE, CAP_OPT_NONE))
 		ret = -EACCES;
 	put_cred(tcred);
 	if (ret)

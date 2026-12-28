@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/iio/consumer.h>
 #include <linux/timekeeping.h>
 
 #define PM8916_PERPH_TYPE 0x04
@@ -53,7 +54,68 @@ struct pm8916_bms_vm_battery {
 	time64_t last_ocv_time;
 	unsigned int vbat_now;
 	unsigned int fake_ocv;
+	struct iio_channel *therm;	/* MPOS: battery NTC on the PMIC VADC, optional */
 };
+
+/*
+ * MPOS: battery thermistor (100 kOhm pull-up to the 1.8 V VADC reference, ratiometric
+ * reading on VADC_LR_MUX1_BAT_THERM). Voltage -> temperature table from the downstream
+ * qpnp-adc-common adcmap_btm_threshold, as used by the stock Z00L kernel ("batt_therm",
+ * scale function 1). Entries: { mV, deci-degC }, voltage falling as temperature rises.
+ */
+static const int pm8916_batt_therm_map[][2] = {
+	{1561, -200}, {1541, -180}, {1521, -160}, {1499, -140}, {1476, -120}, {1452, -100},
+	{1427, -80}, {1401, -60}, {1374, -40}, {1345, -20}, {1316, 0}, {1286, 20}, {1254, 40},
+	{1222, 60}, {1189, 80}, {1156, 100}, {1122, 120}, {1088, 140}, {1054, 160}, {1020, 180},
+	{985, 200}, {951, 220}, {917, 240}, {883, 260}, {850, 280}, {817, 300}, {785, 320},
+	{753, 340}, {722, 360}, {692, 380}, {662, 400}, {634, 420}, {606, 440}, {580, 460},
+	{554, 480}, {529, 500}, {505, 520}, {482, 540}, {459, 560}, {438, 580}, {418, 600},
+	{398, 620}, {379, 640}, {361, 660}, {344, 680}, {328, 700}, {312, 720}, {297, 740},
+	{283, 760}, {270, 780}, {257, 800}, {245, 820}, {234, 840}, {223, 860}, {212, 880},
+	{203, 900},
+};
+
+static int pm8916_bms_vm_read_temp(struct pm8916_bms_vm_battery *bat, int *decidegc)
+{
+	const int n = ARRAY_SIZE(pm8916_batt_therm_map);
+	int uv, mv, i, ret;
+
+	if (!bat->therm)
+		return -ENODATA;
+	ret = iio_read_channel_processed(bat->therm, &uv);
+	if (ret < 0)
+		return ret;
+	/*
+	 * MPOS: the VADC reports ratiometric channels (this NTC, against the 1.8 V
+	 * reference) in mV but absolute ones in uV; accept either.
+	 */
+	mv = uv > 2000 ? uv / 1000 : uv;
+	/*
+	 * MPOS: an open (no battery NTC, ~1.8 V) or shorted thermistor, or a channel without
+	 * conversion, must not read as an extreme temperature: Android shuts the phone down
+	 * when the battery reports 68 C or more.
+	 */
+	if (mv < 100 || mv > 1750) {
+		dev_warn_ratelimited(bat->dev, "battery thermistor reads %d mV, ignoring\n", mv);
+		return -ENODATA;
+	}
+
+	if (mv >= pm8916_batt_therm_map[0][0]) {
+		*decidegc = pm8916_batt_therm_map[0][1];
+		return 0;
+	}
+	for (i = 1; i < n; i++) {
+		if (mv >= pm8916_batt_therm_map[i][0]) {
+			int v0 = pm8916_batt_therm_map[i - 1][0], t0 = pm8916_batt_therm_map[i - 1][1];
+			int v1 = pm8916_batt_therm_map[i][0], t1 = pm8916_batt_therm_map[i][1];
+
+			*decidegc = t0 + (t1 - t0) * (v0 - mv) / (v0 - v1);
+			return 0;
+		}
+	}
+	*decidegc = pm8916_batt_therm_map[n - 1][1];
+	return 0;
+}
 
 static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 					      enum power_supply_property psp,
@@ -61,7 +123,7 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 {
 	struct pm8916_bms_vm_battery *bat = power_supply_get_drvdata(psy);
 	struct power_supply_battery_info *info = bat->info;
-	int supplied;
+	int supplied, temp;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -75,10 +137,29 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
 
+	case POWER_SUPPLY_PROP_TEMP:
+		return pm8916_bms_vm_read_temp(bat, &val->intval);
+
 	case POWER_SUPPLY_PROP_HEALTH:
+		/* MPOS: report heat/cold so Android warns and the framework limits charging. */
+		if (!pm8916_bms_vm_read_temp(bat, &temp)) {
+			if (temp >= 600) {
+				val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+				return 0;
+			}
+			if (temp <= -100) {
+				val->intval = POWER_SUPPLY_HEALTH_COLD;
+				return 0;
+			}
+		}
 		if (bat->vbat_now < info->voltage_min_design_uv)
 			val->intval = POWER_SUPPLY_HEALTH_DEAD;
-		else if (bat->vbat_now > info->voltage_max_design_uv)
+		/*
+		 * MPOS: 50 mV tolerance. At full charge the cell sits at the charger's
+		 * 4.40 V target and the VM-BMS reads ~4.43 V; Android then showed the
+		 * battery health as "Over voltage".
+		 */
+		else if (bat->vbat_now > info->voltage_max_design_uv + 50000)
 			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 		else
 			val->intval = POWER_SUPPLY_HEALTH_GOOD;
@@ -114,6 +195,7 @@ static enum power_supply_property pm8916_bms_vm_battery_properties[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_TEMP,
 };
 
 static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
@@ -251,6 +333,14 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 	bat->last_ocv = tmp * 300;
 	bat->vbat_now = bat->last_ocv;
 	bat->fake_ocv = bat->last_ocv;
+
+	bat->therm = devm_iio_channel_get(dev, "batt_therm");
+	if (IS_ERR(bat->therm)) {
+		if (PTR_ERR(bat->therm) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		dev_warn(dev, "no battery thermistor channel (%ld)\n", PTR_ERR(bat->therm));
+		bat->therm = NULL;
+	}
 
 	psy_cfg.drv_data = bat;
 	psy_cfg.fwnode = dev_fwnode(dev);

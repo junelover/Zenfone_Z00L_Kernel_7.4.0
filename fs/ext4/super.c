@@ -5159,7 +5159,14 @@ static void ext4_set_max_mapping_order(struct super_block *sb)
 {
 	struct ext4_sb_info *sbi = EXT4_SB(sb);
 
-	if (test_opt(sb, DATA_FLAGS) == EXT4_MOUNT_JOURNAL_DATA)
+	/*
+	 * MPOS: fs-verity metadata written past EOF by a 7.4-rc1 kernel with
+	 * large folios is unreadable after reboot ("verity file corrupted;
+	 * can't find descriptor" on ART's odrefresh artifacts). Keep verity
+	 * filesystems on the long-proven single-page folio path.
+	 */
+	if (test_opt(sb, DATA_FLAGS) == EXT4_MOUNT_JOURNAL_DATA ||
+	    ext4_has_feature_verity(sb))
 		sbi->s_max_folio_order = sbi->s_min_folio_order;
 	else
 		sbi->s_max_folio_order = EXT4_MAX_PAGECACHE_ORDER(sb);

@@ -155,7 +155,7 @@ static int wcnss_ctrl_smd_callback(struct rpmsg_device *rpdev,
 		complete(&wcnss->ack);
 		break;
 	case WCNSS_CBC_COMPLETE_IND:
-		dev_dbg(wcnss->dev, "cold boot complete\n");
+		dev_info(wcnss->dev, "cold boot calibration complete\n");
 		complete(&wcnss->cbc);
 		break;
 	default:
@@ -261,6 +261,8 @@ static int wcnss_download_nv(struct wcnss_ctrl *wcnss, bool *expect_cbc)
 		ret = -ETIMEDOUT;
 	} else {
 		*expect_cbc = wcnss->ack_status == WCNSS_ACK_COLD_BOOTING;
+		dev_info(dev, "NV download acked, status %d (%s)\n", wcnss->ack_status,
+			 *expect_cbc ? "cold boot calibration running" : "no calibration");
 		ret = 0;
 	}
 
@@ -311,6 +313,8 @@ static void wcnss_async_probe(struct work_struct *work)
 		ret = wait_for_completion_timeout(&wcnss->cbc, WCNSS_REQUEST_TIMEOUT);
 		if (!ret)
 			dev_err(wcnss->dev, "expected cold boot completion\n");
+		else
+			dev_info(wcnss->dev, "cold boot calibration done, starting WLAN/BT\n");
 	}
 
 	of_platform_populate(wcnss->dev->of_node, NULL, NULL, wcnss->dev);

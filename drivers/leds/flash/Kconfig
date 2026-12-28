@@ -125,6 +125,14 @@ config LEDS_S2M_FLASH
 	  dedicated for every physical LED. The LEDs can be controlled in flash
 	  and torch modes.
 
+config LEDS_SKY81296
+	tristate "LED support for the Skyworks SKY81296 (torch mode)"
+	depends on I2C && OF
+	depends on GPIOLIB
+	help
+	  Torch-mode driver for the Skyworks SKY81296 dual flash LED driver
+	  used in the ASUS Zenfone 2 Laser (ZE550KL).
+
 config LEDS_SGM3140
 	tristate "LED support for the SGM3140"
 	depends on V4L2_FLASH_LED_CLASS || !V4L2_FLASH_LED_CLASS

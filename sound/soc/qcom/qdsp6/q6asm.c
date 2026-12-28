@@ -1552,8 +1552,13 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 
 	spin_unlock_irqrestore(&ac->lock, flags);
 	rc = apr_send_pkt(ac->adev, pkt);
-	if (rc == pkt_size)
+	if (rc == pkt_size) {
 		rc = 0;
+	} else if (rc < 0) {
+		/* Not queued: the same buffer goes next, or data and buffers get out of step. */
+		guard(spinlock_irqsave)(&ac->lock);
+		port->dsp_buf = port->dsp_buf ? port->dsp_buf - 1 : port->num_periods - 1;
+	}
 
 	return rc;
 }
