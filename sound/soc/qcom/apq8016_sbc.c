@@ -57,6 +57,14 @@ static bool hires;
 module_param(hires, bool, 0644);
 MODULE_PARM_DESC(hires, "Run the QDSP6 MI2S back ends at 24 bit instead of 16");
 
+/*
+ * MPOS: Bluetooth headset microphone. The WCNSS hands SCO sound to the QDSP6 inside the SoC,
+ * at 8 kHz (CVSD) or 16 kHz (mSBC). Read when a stream starts.
+ */
+static bool bt_sco_wb;
+module_param(bt_sco_wb, bool, 0644);
+MODULE_PARM_DESC(bt_sco_wb, "Run the internal Bluetooth SCO link at 16 kHz instead of 8");
+
 static struct snd_soc_jack_pin apq8016_sbc_jack_pins[] = {
 	{
 		.pin = "Mic Jack",
@@ -194,9 +202,23 @@ static int qdsp6_dai_get_lpass_id(struct snd_soc_dai *cpu_dai)
 	}
 }
 
+static bool msm8916_qdsp6_is_bt(struct snd_soc_pcm_runtime *rtd)
+{
+	switch (snd_soc_rtd_to_cpu(rtd, 0)->id) {
+	case INT_BT_SCO_RX:
+	case INT_BT_SCO_TX:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int msm8916_qdsp6_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+
+	if (msm8916_qdsp6_is_bt(rtd))
+		return 0;
 
 	snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
 	return apq8016_dai_init(rtd, qdsp6_dai_get_lpass_id(cpu_dai));
@@ -209,6 +231,9 @@ static int msm8916_qdsp6_startup(struct snd_pcm_substream *substream)
 	struct apq8016_sbc_data *data = snd_soc_card_get_drvdata(card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	int mi2s, ret;
+
+	if (msm8916_qdsp6_is_bt(rtd))
+		return 0;
 
 	mi2s = qdsp6_dai_get_lpass_id(cpu_dai);
 	if (mi2s < 0)
@@ -257,6 +282,14 @@ static int msm8916_qdsp6_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+	if (msm8916_qdsp6_is_bt(rtd)) {
+		rate->min = rate->max = READ_ONCE(bt_sco_wb) ? 16000 : 8000;
+		channels->min = channels->max = 1;
+		snd_mask_none(fmt);
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+		return 0;
+	}
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
@@ -312,7 +345,7 @@ static int apq8016_sbc_platform_probe(struct platform_device *pdev)
 	if (!add_ops)
 		return -EINVAL;
 
-	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	data = devm_kzalloc_obj(dev, *data);
 	if (!data)
 		return -ENOMEM;
 

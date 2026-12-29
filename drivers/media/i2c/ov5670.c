@@ -2385,6 +2385,32 @@ static int ov5670_mipi_configure(struct ov5670 *ov5670)
 				OV5670_MIPI_SC_CTRL0_RESERVED);
 }
 
+/*
+ * MPOS: what ASUS's settings for the Q5V41B module set differently: defect pixel correction and
+ * black level, and the binning mode. Off = the tables above alone. Takes effect at stream start.
+ */
+static int stock_tuning = 1;
+module_param(stock_tuning, int, 0644);
+MODULE_PARM_DESC(stock_tuning, "use the phone maker's pixel correction settings");
+
+static int ov5670_stock_tuning(struct ov5670 *ov5670)
+{
+	static const struct ov5670_reg regs[] = {
+		{0x400a, 0x02}, {0x400b, 0x00}, {0x578c, 0x00}, {0x5790, 0x00},
+	};
+	const struct ov5670_reg_list list = {
+		.num_of_regs = ARRAY_SIZE(regs), .regs = regs,
+	};
+	int ret;
+
+	if (!stock_tuning)
+		return 0;
+	ret = ov5670_write_reg_list(ov5670, &list);
+	if (!ret && ov5670->cur_mode->width == 1296 && ov5670->cur_mode->height == 972)
+		ret = ov5670_write_reg(ov5670, 0x4502, OV5670_REG_VALUE_08BIT, 0x44);
+	return ret;
+}
+
 /* Prepare streaming by writing default values and customized values */
 static int ov5670_start_streaming(struct ov5670 *ov5670)
 {
@@ -2421,6 +2447,10 @@ static int ov5670_start_streaming(struct ov5670 *ov5670)
 		dev_err(ov5670->dev, "%s failed to set mode\n", __func__);
 		return ret;
 	}
+
+	ret = ov5670_stock_tuning(ov5670);
+	if (ret)
+		return ret;
 
 	ret = ov5670_mipi_configure(ov5670);
 	if (ret) {
@@ -2650,7 +2680,7 @@ static int ov5670_probe(struct i2c_client *client)
 	bool full_power;
 	int ret;
 
-	ov5670 = devm_kzalloc(&client->dev, sizeof(*ov5670), GFP_KERNEL);
+	ov5670 = devm_kzalloc_obj(&client->dev, *ov5670);
 	if (!ov5670)
 		return -ENOMEM;
 

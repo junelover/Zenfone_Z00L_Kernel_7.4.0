@@ -26,6 +26,11 @@
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 		charge-full-design-microamp-hours = <3000000>;
+		/* Stock charges with up to 2 A; gentler, as the supplies hardly give more. */
+		constant-charge-current-max-microamp = <1300000>;
+		constant-charge-voltage-max-microvolt = <4380000>;
+		/* Measured on the phone: 0.21 V for 0.53 A, contacts and wiring included. */
+		factory-internal-resistance-micro-ohms = <390000>;
 
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 = <4372000 100>, <4306000 95>, <4247000 90>,
@@ -205,8 +210,21 @@
 		compatible = "summit,smb358";
 		reg = <0x6a>;
 		interrupts-extended = <&tlmm 20 IRQ_TYPE_EDGE_BOTH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&charger_inok_default>;
 		monitored-battery = <&battery>;
 		summit,enable-usb-charging;
+		/* For supplies that no computer is behind; computers get 500 mA. */
+		summit,charger-current-limit-microamp = <1000000>;
+		summit,battery-supply-name = "pm8916-bms-vm";
+		otg-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
+
+		/* 5 V for what is plugged in with an OTG adapter, 500 mA. */
+		usb_vbus: usb-vbus {
+			regulator-name = "usb_vbus";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+		};
 	};
 };
 
@@ -214,8 +232,9 @@
 	monitored-battery = <&battery>;
 	power-supplies = <&smb358>;
 	/* MPOS: battery NTC for the temperature reading (stock: VADC chan 0x30 "batt_therm"). */
-	io-channels = <&pm8916_vadc VADC_LR_MUX1_BAT_THERM>;
-	io-channel-names = "batt_therm";
+	io-channels = <&pm8916_vadc VADC_LR_MUX1_BAT_THERM>, <&pm8916_vadc VADC_REF_625MV>,
+		      <&pm8916_vadc VADC_REF_1250MV>;
+	io-channel-names = "batt_therm", "ref_625mv", "ref_1250mv";
 	status = "okay";
 };
 
@@ -547,6 +566,8 @@
 &usb {
 	status = "okay";
 	extcon = <&usb_id>, <&usb_id>;
+	vbus-supply = <&usb_vbus>;
+	power-supplies = <&smb358>;
 };
 
 &usb_hs_phy {
@@ -657,6 +678,14 @@
 		};
 	};
 
+	/* INOK of the charger only pulls low. */
+	charger_inok_default: charger-inok-default-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
 	usb_id_default: usb-id-default-state {
 		pins = "gpio110";
 		function = "gpio";
@@ -708,5 +737,58 @@
 	opp-1209600000 {
 		opp-hz = /bits/ 64 <1209600000>;
 		opp-microvolt = <1275000>;
+	};
+};
+
+/* Bluetooth headset microphone: SCO sound goes from the WCNSS to the QDSP6 inside the SoC */
+/ {
+	bt_sco: bt-sco {
+		compatible = "linux,bt-sco";
+		#sound-dai-cells = <1>;
+	};
+};
+
+&sound {
+	backend2-dai-link {
+		link-name = "Internal BT SCO RX";
+
+		cpu {
+			sound-dai = <&q6afedai INT_BT_SCO_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&bt_sco 1>;
+		};
+	};
+
+	backend3-dai-link {
+		link-name = "Internal BT SCO TX";
+
+		cpu {
+			sound-dai = <&q6afedai INT_BT_SCO_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&bt_sco 1>;
+		};
+	};
+
+	/* A front end of its own, routed to the two links above (init.z00l.audio.sh) */
+	frontend5-dai-link {
+		link-name = "MultiMedia5";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+		};
+	};
+};
+
+&q6asmdai {
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
 	};
 };

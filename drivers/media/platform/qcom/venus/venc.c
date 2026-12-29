@@ -1557,6 +1557,16 @@ static int venc_close(struct file *file)
 	struct venus_inst *inst = to_inst(file);
 
 	venc_pm_get(inst);
+
+	/*
+	 * The firmware session opens with the first REQBUFS but is released
+	 * with the last buffer that was used. Closed before any buffer got
+	 * there, it stayed open in the firmware, which refuses new sessions
+	 * after eight of them until the next boot.
+	 */
+	if (!inst->buf_count && inst->state != INST_UNINIT)
+		venc_release_session(inst);
+
 	venus_close_common(inst, file);
 	inst->enc_state = VENUS_ENC_STATE_DEINIT;
 	venc_pm_put(inst, false);

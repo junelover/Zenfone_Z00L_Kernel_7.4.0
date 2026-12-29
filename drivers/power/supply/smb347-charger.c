@@ -15,10 +15,16 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
+#include <linux/mutex.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/gpio/consumer.h>
 #include <linux/regulator/driver.h>
+#include <linux/workqueue.h>
 
 #include <dt-bindings/power/summit,smb347-charger.h>
 
@@ -43,6 +49,10 @@
 #define CFG_CURRENT_LIMIT_DC_MASK		0xf0
 #define CFG_CURRENT_LIMIT_DC_SHIFT		4
 #define CFG_CURRENT_LIMIT_USB_MASK		0x0f
+#define CFG_CURRENT_LIMIT_SMB358_MASK		0xf0
+#define CFG_CURRENT_LIMIT_SMB358_SHIFT		4
+#define CFG_VARIOUS				0x02
+#define CFG_VARIOUS_AICL			BIT(4)
 #define CFG_FLOAT_VOLTAGE			0x03
 #define CFG_FLOAT_VOLTAGE_FLOAT_MASK		0x3f
 #define CFG_FLOAT_VOLTAGE_THRESHOLD_MASK	0xc0
@@ -99,6 +109,7 @@
 #define CMD_A_OTG_ENABLED			BIT(4)
 #define CMD_A_ALLOW_WRITE			BIT(7)
 #define CMD_B					0x31
+#define CMD_B_USB_HC				BIT(0)
 #define CMD_C					0x33
 
 /* Interrupt Status registers */
@@ -129,6 +140,7 @@
 #define STAT_C_CHG_TERM				BIT(5)
 #define STAT_C_CHARGER_ERROR			BIT(6)
 #define STAT_E					0x3f
+#define STAT_E_AICL_RESULT_MASK			0x0f
 
 #define SMB347_MAX_REGISTER			0x3f
 
@@ -144,6 +156,7 @@
  * @usb_online: is USB input connected
  * @irq_unsupported: is interrupt unsupported by SMB hardware
  * @usb_vbus_enabled: is USB VBUS powered by SMB charger
+ * @otg_gpio: optional line to the chip's OTG pin, where the pin controls VBUS
  * @max_charge_current: maximum current (in uA) the battery can be charged
  * @max_charge_voltage: maximum voltage (in uV) the battery can be charged
  * @pre_charge_current: current (in uA) to use in pre-charging phase
@@ -204,6 +217,7 @@ struct smb347_charger {
 	bool			usb_online;
 	bool			irq_unsupported;
 	bool			usb_vbus_enabled;
+	struct gpio_desc	*otg_gpio;
 
 	unsigned int		max_charge_current;
 	unsigned int		max_charge_voltage;
@@ -225,6 +239,20 @@ struct smb347_charger {
 	bool			use_usb_otg;
 	unsigned int		enable_control;
 	unsigned int		inok_polarity;
+
+	/* SMB358 with a separate limit for wall chargers, see smb358_manage() */
+	unsigned int		charger_current_limit;
+	const char		*battery_name;
+	struct delayed_work	manage_work;
+	struct mutex		lock;		/* the chip's settings */
+	unsigned long		decide_at;
+	unsigned long		retry_at;	/* when to look for more input current */
+	bool			host_present;
+	bool			ready;		/* probe is done with the chip */
+	unsigned int		input_limit;
+	bool			configured;	/* since the supply came */
+	unsigned int		last_stat_c;
+	int			temp_range;
 };
 
 enum smb_charger_chipid {
@@ -275,6 +303,11 @@ static const unsigned int ccc_tbl[NUM_CHIP_TYPES][4] = {
 	[SMB345] = {  200000,  450000,  600000,  900000 },
 	[SMB347] = {  250000,  700000,  900000, 1200000 },
 	[SMB358] = {  200000,  450000,  600000,  900000 },
+};
+
+/* SMB358 input current limit in uA, as the vendor driver has it */
+static const unsigned int smb358_icl_tbl[] = {
+	300000, 500000, 700000, 1000000, 1200000, 1300000, 1800000, 2000000,
 };
 
 /* Convert register value to current using lookup table */
@@ -393,9 +426,21 @@ static inline int smb347_charging_disable(struct smb347_charger *smb)
 	return smb347_charging_set(smb, false);
 }
 
+/* Not during probe, which opens and closes the chip's settings itself and kicks at its end. */
+static void smb358_kick(struct smb347_charger *smb, unsigned long delay)
+{
+	if (READ_ONCE(smb->ready))
+		mod_delayed_work(system_freezable_wq, &smb->manage_work, delay);
+}
+
 static int smb347_start_stop_charging(struct smb347_charger *smb)
 {
 	int ret;
+
+	if (smb->charger_current_limit) {
+		smb358_kick(smb, 0);
+		return 0;
+	}
 
 	/*
 	 * Depending on whether valid power source is connected or not, we
@@ -494,6 +539,17 @@ static int smb347_set_current_limits(struct smb347_charger *smb)
 	return 0;
 }
 
+static int smb347_float_to_hw(struct smb347_charger *smb, int uv)
+{
+	int val = (clamp_val(uv, 3500000, 4500000) - 3500000) / 20000;
+
+	/* SMB358 has an extra 4.35 V step. */
+	if (smb->id == SMB358 && uv >= 4350000)
+		val++;
+
+	return val;
+}
+
 static int smb347_set_voltage_limits(struct smb347_charger *smb)
 {
 	int ret;
@@ -516,8 +572,7 @@ static int smb347_set_voltage_limits(struct smb347_charger *smb)
 		ret = smb->max_charge_voltage;
 
 		/* uV */
-		ret = clamp_val(ret, 3500000, 4500000) - 3500000;
-		ret /= 20000;
+		ret = smb347_float_to_hw(smb, ret);
 
 		ret = regmap_update_bits(smb->regmap, CFG_FLOAT_VOLTAGE,
 					 CFG_FLOAT_VOLTAGE_FLOAT_MASK, ret);
@@ -697,14 +752,11 @@ static int smb347_set_writable(struct smb347_charger *smb, bool writable,
 	return ret;
 }
 
-static int smb347_hw_init(struct smb347_charger *smb)
+/* Programs the platform's settings; the chip has to be writable. */
+static int smb347_configure(struct smb347_charger *smb)
 {
 	unsigned int val;
 	int ret;
-
-	ret = smb347_set_writable(smb, true, false);
-	if (ret < 0)
-		return ret;
 
 	/*
 	 * Program the platform specific configuration values to the device
@@ -712,19 +764,19 @@ static int smb347_hw_init(struct smb347_charger *smb)
 	 */
 	ret = smb347_set_charge_current(smb);
 	if (ret < 0)
-		goto fail;
+		return ret;
 
 	ret = smb347_set_current_limits(smb);
 	if (ret < 0)
-		goto fail;
+		return ret;
 
 	ret = smb347_set_voltage_limits(smb);
 	if (ret < 0)
-		goto fail;
+		return ret;
 
 	ret = smb347_set_temp_limits(smb);
 	if (ret < 0)
-		goto fail;
+		return ret;
 
 	/* If USB charging is disabled we put the USB in suspend mode */
 	if (!smb->use_usb) {
@@ -732,7 +784,7 @@ static int smb347_hw_init(struct smb347_charger *smb)
 					 CMD_A_SUSPEND_ENABLED,
 					 CMD_A_SUSPEND_ENABLED);
 		if (ret < 0)
-			goto fail;
+			return ret;
 	}
 
 	/*
@@ -742,7 +794,7 @@ static int smb347_hw_init(struct smb347_charger *smb)
 	ret = regmap_update_bits(smb->regmap, CFG_OTHER, CFG_OTHER_RID_MASK,
 		smb->use_usb_otg ? CFG_OTHER_RID_ENABLED_AUTO_OTG : 0);
 	if (ret < 0)
-		goto fail;
+		return ret;
 
 	/* Activate pin control, making it writable. */
 	switch (smb->enable_control) {
@@ -750,7 +802,7 @@ static int smb347_hw_init(struct smb347_charger *smb)
 	case SMB3XX_CHG_ENABLE_PIN_ACTIVE_HIGH:
 		ret = regmap_set_bits(smb->regmap, CFG_PIN, CFG_PIN_EN_CTRL);
 		if (ret < 0)
-			goto fail;
+			return ret;
 	}
 
 	/*
@@ -773,10 +825,25 @@ static int smb347_hw_init(struct smb347_charger *smb)
 	ret = regmap_update_bits(smb->regmap, CFG_PIN, CFG_PIN_EN_CTRL_MASK,
 				 val);
 	if (ret < 0)
-		goto fail;
+		return ret;
 
 	/* Disable Automatic Power Source Detection (APSD) interrupt. */
 	ret = regmap_update_bits(smb->regmap, CFG_PIN, CFG_PIN_EN_APSD_IRQ, 0);
+	if (ret < 0)
+		return ret;
+
+	return 0;
+}
+
+static int smb347_hw_init(struct smb347_charger *smb)
+{
+	int ret;
+
+	ret = smb347_set_writable(smb, true, false);
+	if (ret < 0)
+		return ret;
+
+	ret = smb347_configure(smb);
 	if (ret < 0)
 		goto fail;
 
@@ -791,12 +858,226 @@ fail:
 	return ret;
 }
 
+/*
+ * The input limit only takes effect when the automatic input current limit (AICL) starts over:
+ * it then lowers the current until the supply holds its voltage.
+ */
+static int smb358_set_input_limit(struct smb347_charger *smb, unsigned int ua)
+{
+	bool hc = ua > 500000;
+	unsigned int various;
+	int val, ret;
+
+	val = current_to_hw(smb358_icl_tbl, ARRAY_SIZE(smb358_icl_tbl), ua);
+	if (val < 0)
+		return val;
+
+	ret = regmap_clear_bits(smb->regmap, CFG_VARIOUS, CFG_VARIOUS_AICL);
+	if (!ret)
+		ret = regmap_update_bits(smb->regmap, CFG_CURRENT_LIMIT,
+					 CFG_CURRENT_LIMIT_SMB358_MASK,
+					 val << CFG_CURRENT_LIMIT_SMB358_SHIFT);
+	/* Up to 500 mA the USB mode chosen by the pin will do. */
+	if (!ret)
+		ret = regmap_update_bits(smb->regmap, CMD_B, CMD_B_USB_HC, hc ? CMD_B_USB_HC : 0);
+	if (!ret)
+		ret = regmap_update_bits(smb->regmap, CFG_PIN, CFG_PIN_EN_CTRL,
+					 hc ? 0 : CFG_PIN_EN_CTRL);
+	if (!ret)
+		ret = regmap_set_bits(smb->regmap, CFG_VARIOUS, CFG_VARIOUS_AICL);
+	if (!ret)
+		ret = regmap_read(smb->regmap, CFG_VARIOUS, &various);
+	/* The caller tries again on its next round. */
+	if (!ret && !(various & CFG_VARIOUS_AICL))
+		ret = -EIO;
+
+	return ret;
+}
+
+/* The vendor's battery temperature ranges, in 0.1 degree C and uA. */
+static const struct {
+	int from;
+	unsigned int current_ua;
+} smb358_temp_ranges[] = {
+	{ INT_MIN, 0 }, { 15, 600000 }, { 100, 1300000 }, { 200, 2000000 },
+	{ 500, 1300000 }, { 600, 0 },
+};
+
+#define SMB358_TEMP_NORMAL	3
+#define SMB358_TEMP_WARM	4
+#define SMB358_TEMP_HYSTERESIS	30
+#define SMB358_WARM_FLOAT_UV	4100000
+
+static int smb358_temp_range(int old, int temp)
+{
+	int i, new = 0;
+
+	for (i = 1; i < ARRAY_SIZE(smb358_temp_ranges); i++)
+		if (temp >= smb358_temp_ranges[i].from)
+			new = i;
+
+	/* Too cold or too hot to charge holds at once, whatever came before. */
+	if (!smb358_temp_ranges[new].current_ua)
+		return new;
+
+	/* Only back towards normal once it is 3 degrees past the border. */
+	if (new > old && old < SMB358_TEMP_NORMAL &&
+	    temp < smb358_temp_ranges[new].from + SMB358_TEMP_HYSTERESIS)
+		new = max(old, new - 1);
+	else if (new < old && old > SMB358_TEMP_NORMAL &&
+		 temp >= smb358_temp_ranges[new + 1].from - SMB358_TEMP_HYSTERESIS)
+		new = min(old, new + 1);
+
+	return new;
+}
+
+static bool smb358_read_battery(struct smb347_charger *smb, int *temp, int *vbat)
+{
+	union power_supply_propval val;
+	struct power_supply *battery;
+	bool ok = false;
+
+	battery = power_supply_get_by_name(smb->battery_name);
+	if (!battery)
+		return false;
+
+	if (!power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP, &val)) {
+		*temp = val.intval;
+		if (!power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val)) {
+			*vbat = val.intval;
+			ok = true;
+		}
+	}
+	power_supply_put(battery);
+
+	return ok;
+}
+
+/*
+ * The chip cannot tell a wall charger from a computer, and it forgets its settings when the
+ * supply goes away. A computer talks to the USB controller within seconds, which reports it
+ * through POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT; a supply that stays silent is a charger.
+ */
+static void smb358_manage(struct work_struct *work)
+{
+	struct smb347_charger *smb = container_of(work, struct smb347_charger, manage_work.work);
+	unsigned int uv_stat, stat_e, stat_c = 0, limit = 500000, current_ua = 450000;
+	int temp, vbat, float_uv = smb->max_charge_voltage;
+	bool online, charge, known, changed = false;
+
+	mutex_lock(&smb->lock);
+
+	if (regmap_read(smb->regmap, IRQSTAT_E, &uv_stat))
+		goto again;
+
+	/* The 5 V may be our own. */
+	online = !smb->usb_vbus_enabled && !(uv_stat & IRQSTAT_E_USBIN_UV_STAT);
+	if (online != smb->usb_online) {
+		smb->usb_online = online;
+		smb->input_limit = 0;
+		smb->configured = false;
+		smb->decide_at = jiffies + 5 * HZ;
+		changed = true;
+		dev_info(smb->dev, "power %s\n", online ? "connected" : "gone");
+	}
+
+	if (smb->usb_vbus_enabled)
+		goto idle;
+
+	if (!online) {
+		smb->host_present = false;
+		if (smb->input_limit != 500000 && !smb347_set_writable(smb, true, false)) {
+			if (!smb358_set_input_limit(smb, 500000))
+				smb->input_limit = 500000;
+			smb347_set_writable(smb, false, false);
+		}
+		goto idle;
+	}
+
+	known = smb358_read_battery(smb, &temp, &vbat);
+	charge = true;
+	if (known) {
+		smb->temp_range = smb358_temp_range(smb->temp_range, temp);
+		current_ua = smb358_temp_ranges[smb->temp_range].current_ua;
+		charge = current_ua;
+		if (smb->temp_range == SMB358_TEMP_WARM) {
+			float_uv = SMB358_WARM_FLOAT_UV;
+			charge = vbat < SMB358_WARM_FLOAT_UV + 10000;
+		}
+		if (smb->max_charge_current)
+			current_ua = min(current_ua, smb->max_charge_current);
+		if (!smb->host_present && time_after_eq(jiffies, smb->decide_at))
+			limit = smb->charger_current_limit;
+	}
+
+	if (smb347_set_writable(smb, true, false))
+		goto again;
+	if (!smb->configured)
+		smb->configured = !smb347_configure(smb);
+	if (charge) {
+		int fcc = current_to_hw(fcc_tbl[smb->id], ARRAY_SIZE(fcc_tbl[smb->id]), current_ua);
+
+		regmap_update_bits(smb->regmap, CFG_CHARGE_CURRENT, CFG_CHARGE_CURRENT_FCC_MASK,
+				   fcc << CFG_CHARGE_CURRENT_FCC_SHIFT);
+		if (float_uv)
+			regmap_update_bits(smb->regmap, CFG_FLOAT_VOLTAGE,
+					   CFG_FLOAT_VOLTAGE_FLOAT_MASK,
+					   smb347_float_to_hw(smb, float_uv));
+	}
+	/* A short dip of the supply makes AICL go down and it never comes up again by itself. */
+	if (limit == smb->input_limit && time_after_eq(jiffies, smb->retry_at)) {
+		if (!regmap_read(smb->regmap, STAT_E, &stat_e) &&
+		    hw_to_current(smb358_icl_tbl, ARRAY_SIZE(smb358_icl_tbl),
+				  stat_e & STAT_E_AICL_RESULT_MASK) < (int)limit)
+			smb358_set_input_limit(smb, limit);
+		smb->retry_at = jiffies + 60 * HZ;
+	}
+	if (limit != smb->input_limit) {
+		if (!smb358_set_input_limit(smb, limit)) {
+			smb->input_limit = limit;
+			smb->retry_at = jiffies + 15 * HZ;
+			changed = true;
+			dev_info(smb->dev, "input limit %u mA\n", limit / 1000);
+		}
+	}
+	smb347_charging_set(smb, charge);
+	smb347_set_writable(smb, false, false);
+
+	if (!regmap_read(smb->regmap, STAT_C, &stat_c) &&
+	    (stat_c ^ smb->last_stat_c) & (STAT_C_CHG_MASK | STAT_C_CHG_TERM | STAT_C_CHARGER_ERROR))
+		changed = true;
+	smb->last_stat_c = stat_c;
+
+	/* Nobody would watch the temperature during system sleep. */
+	if (limit > 500000 && (stat_c & STAT_C_CHG_MASK))
+		pm_stay_awake(smb->dev);
+	else
+		pm_relax(smb->dev);
+again:
+	queue_delayed_work(system_freezable_wq, &smb->manage_work,
+			   time_before(jiffies, smb->decide_at) ? 2 * HZ : 20 * HZ);
+	goto out;
+idle:
+	pm_relax(smb->dev);
+out:
+	mutex_unlock(&smb->lock);
+	if (changed)
+		power_supply_changed(smb->usb);
+}
+
 static irqreturn_t smb347_interrupt(int irq, void *data)
 {
 	struct smb347_charger *smb = data;
 	unsigned int stat_c, irqstat_c, irqstat_d, irqstat_e;
 	bool handled = false;
 	int ret;
+
+	if (smb->charger_current_limit) {
+		/* Long enough awake to see what was plugged in. */
+		pm_wakeup_event(smb->dev, 8000);
+		smb358_kick(smb, HZ / 10);
+		return IRQ_HANDLED;
+	}
 
 	/* SMB347 it needs at least 20ms for setting IRQSTAT_E_*IN_UV_IRQ */
 	usleep_range(25000, 35000);
@@ -1037,6 +1318,8 @@ static int get_const_charge_voltage(struct smb347_charger *smb)
 		v = 0x3d;
 
 	intval = 3500000 + v * 20000;
+	if (smb->id == SMB358 && v > 0x2a)
+		intval = v == 0x2b ? 4350000 : intval - 20000;
 
 	return intval;
 }
@@ -1154,9 +1437,38 @@ static int smb347_get_property_locked(struct power_supply *psy,
 		val->intval = ret;
 		break;
 
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (!smb->charger_current_limit)
+			return -EINVAL;
+		if (!smb->usb_online)
+			return -ENODATA;
+		ret = regmap_read(smb->regmap, STAT_E, &val->intval);
+		if (ret < 0)
+			return ret;
+		/* What the supply turned out to be able to give. */
+		val->intval = hw_to_current(smb358_icl_tbl, ARRAY_SIZE(smb358_icl_tbl),
+					    val->intval & STAT_E_AICL_RESULT_MASK);
+		break;
+
 	default:
 		return -EINVAL;
 	}
+
+	return 0;
+}
+
+static int smb358_set_property(struct power_supply *psy, enum power_supply_property prop,
+			       const union power_supply_propval *val)
+{
+	struct smb347_charger *smb = power_supply_get_drvdata(psy);
+
+	if (prop != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || !smb->charger_current_limit)
+		return -EINVAL;
+
+	mutex_lock(&smb->lock);
+	smb->host_present = val->intval <= 500000;
+	mutex_unlock(&smb->lock);
+	smb358_kick(smb, 0);
 
 	return 0;
 }
@@ -1188,6 +1500,15 @@ static enum power_supply_property smb347_properties[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 };
 
+static const enum power_supply_property smb358_properties[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+};
+
 static bool smb347_volatile_reg(struct device *dev, unsigned int reg)
 {
 	switch (reg) {
@@ -1211,6 +1532,7 @@ static bool smb347_readable_reg(struct device *dev, unsigned int reg)
 	switch (reg) {
 	case CFG_CHARGE_CURRENT:
 	case CFG_CURRENT_LIMIT:
+	case CFG_VARIOUS:
 	case CFG_FLOAT_VOLTAGE:
 	case CFG_STAT:
 	case CFG_PIN:
@@ -1253,6 +1575,11 @@ static void smb347_dt_parse_dev_info(struct smb347_charger *smb)
 				 &smb->mains_current_limit);
 	device_property_read_u32(dev, "summit,usb-current-limit-microamp",
 				 &smb->usb_hc_current_limit);
+
+	if (smb->id == SMB358 &&
+	    !device_property_read_string(dev, "summit,battery-supply-name", &smb->battery_name))
+		device_property_read_u32(dev, "summit,charger-current-limit-microamp",
+					 &smb->charger_current_limit);
 
 	/* For thermometer monitoring */
 	device_property_read_u32(dev, "summit,chip-temperature-threshold-celsius",
@@ -1356,7 +1683,10 @@ static int smb347_usb_vbus_set_new_current_limit(struct smb347_charger *smb,
 	unsigned int val = CFG_OTG_CURRENT_LIMIT_250mA;
 	int ret;
 
-	if (max_uA >= 750000)
+	/* SMB358 counts differently: 0 is 250 mA and this bit alone 500 mA. */
+	if (smb->id == SMB358)
+		val = max_uA >= 500000 ? CFG_OTG_CURRENT_LIMIT_250mA : 0;
+	else if (max_uA >= 750000)
 		val |= CFG_OTG_CURRENT_LIMIT_750mA;
 
 	ret = regmap_update_bits(smb->regmap, CFG_OTG, mask, val);
@@ -1372,6 +1702,8 @@ static int smb347_usb_vbus_set_current_limit(struct regulator_dev *rdev,
 	struct smb347_charger *smb = rdev_get_drvdata(rdev);
 	int ret;
 
+	guard(mutex)(&smb->lock);
+
 	ret = smb347_set_writable(smb, true, true);
 	if (ret < 0)
 		return ret;
@@ -1386,6 +1718,8 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 {
 	struct smb347_charger *smb = rdev_get_drvdata(rdev);
 	int ret, max_uA;
+
+	guard(mutex)(&smb->lock);
 
 	ret = smb347_set_writable(smb, true, true);
 	if (ret < 0)
@@ -1418,6 +1752,8 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 	}
 
 	max_uA = ret;
+	if (smb->id == SMB358)
+		max_uA = 500000;
 
 	ret = smb347_usb_vbus_set_new_current_limit(smb, 250000);
 	if (ret < 0) {
@@ -1431,6 +1767,7 @@ static int smb347_usb_vbus_regulator_enable(struct regulator_dev *rdev)
 		goto done;
 	}
 
+	gpiod_set_value_cansleep(smb->otg_gpio, 1);
 	smb->usb_vbus_enabled = true;
 
 	ret = smb347_usb_vbus_set_new_current_limit(smb, max_uA);
@@ -1449,10 +1786,13 @@ static int smb347_usb_vbus_regulator_disable(struct regulator_dev *rdev)
 	struct smb347_charger *smb = rdev_get_drvdata(rdev);
 	int ret;
 
+	guard(mutex)(&smb->lock);
+
 	ret = smb347_set_writable(smb, true, true);
 	if (ret < 0)
 		return ret;
 
+	gpiod_set_value_cansleep(smb->otg_gpio, 0);
 	ret = regmap_clear_bits(smb->regmap, CMD_A, CMD_A_OTG_ENABLED);
 	if (ret < 0) {
 		dev_err(smb->dev, "failed to disable USB VBUS\n");
@@ -1491,6 +1831,16 @@ static const struct regmap_config smb347_regmap = {
 	.cache_type	= REGCACHE_MAPLE,
 };
 
+/* SMB358 goes back to its defaults when it loses its supply, so the cache would be wrong. */
+static const struct regmap_config smb358_regmap = {
+	.reg_bits	= 8,
+	.val_bits	= 8,
+	.max_register	= SMB347_MAX_REGISTER,
+	.volatile_reg	= smb347_volatile_reg,
+	.readable_reg	= smb347_readable_reg,
+	.cache_type	= REGCACHE_NONE,
+};
+
 static const struct regulator_ops smb347_usb_vbus_regulator_ops = {
 	.is_enabled	= regulator_is_enabled_regmap,
 	.enable		= smb347_usb_vbus_regulator_enable,
@@ -1515,6 +1865,15 @@ static const struct power_supply_desc smb347_usb_desc = {
 	.num_properties	= ARRAY_SIZE(smb347_properties),
 };
 
+static const struct power_supply_desc smb358_usb_desc = {
+	.name		= "smb347-usb",
+	.type		= POWER_SUPPLY_TYPE_USB,
+	.get_property	= smb347_get_property,
+	.set_property	= smb358_set_property,
+	.properties	= smb358_properties,
+	.num_properties	= ARRAY_SIZE(smb358_properties),
+};
+
 static const struct regulator_desc smb347_usb_vbus_regulator_desc = {
 	.name		= "smb347-usb-vbus",
 	.of_match	= of_match_ptr("usb-vbus"),
@@ -1537,18 +1896,28 @@ static int smb347_probe(struct i2c_client *client)
 	struct smb347_charger *smb;
 	int ret;
 
-	smb = devm_kzalloc(dev, sizeof(*smb), GFP_KERNEL);
+	smb = devm_kzalloc_obj(dev, *smb);
 	if (!smb)
 		return -ENOMEM;
 	smb->dev = &client->dev;
 	smb->id = id->driver_data;
+	mutex_init(&smb->lock);
+	INIT_DELAYED_WORK(&smb->manage_work, smb358_manage);
+	smb->temp_range = SMB358_TEMP_NORMAL;
+	/* The USB gadget only comes up with user space. */
+	smb->decide_at = jiffies + 90 * HZ;
 	i2c_set_clientdata(client, smb);
 
 	smb347_dt_parse_dev_info(smb);
 	if (!smb->use_mains && !smb->use_usb)
 		return -EINVAL;
 
-	smb->regmap = devm_regmap_init_i2c(client, &smb347_regmap);
+	smb->otg_gpio = devm_gpiod_get_optional(dev, "otg", GPIOD_OUT_LOW);
+	if (IS_ERR(smb->otg_gpio))
+		return dev_err_probe(dev, PTR_ERR(smb->otg_gpio), "OTG line\n");
+
+	smb->regmap = devm_regmap_init_i2c(client,
+					   smb->id == SMB358 ? &smb358_regmap : &smb347_regmap);
 	if (IS_ERR(smb->regmap))
 		return PTR_ERR(smb->regmap);
 
@@ -1562,7 +1931,8 @@ static int smb347_probe(struct i2c_client *client)
 	}
 
 	if (smb->use_usb) {
-		smb->usb = devm_power_supply_register(dev, &smb347_usb_desc,
+		smb->usb = devm_power_supply_register(dev, smb->charger_current_limit ?
+						      &smb358_usb_desc : &smb347_usb_desc,
 						      &mains_usb_cfg);
 		if (IS_ERR(smb->usb))
 			return PTR_ERR(smb->usb);
@@ -1589,7 +1959,16 @@ static int smb347_probe(struct i2c_client *client)
 						&usb_rdev_cfg);
 	if (IS_ERR(smb->usb_rdev)) {
 		smb347_irq_disable(smb);
+		cancel_delayed_work_sync(&smb->manage_work);
 		return PTR_ERR(smb->usb_rdev);
+	}
+
+	if (smb->charger_current_limit) {
+		device_init_wakeup(dev, true);
+		if (client->irq && dev_pm_set_wake_irq(dev, client->irq))
+			dev_warn(dev, "plugging in will not wake the system\n");
+		WRITE_ONCE(smb->ready, true);
+		smb358_kick(smb, 0);
 	}
 
 	return 0;
@@ -1601,6 +1980,11 @@ static void smb347_remove(struct i2c_client *client)
 
 	smb347_usb_vbus_regulator_disable(smb->usb_rdev);
 	smb347_irq_disable(smb);
+	if (smb->charger_current_limit) {
+		disable_irq(client->irq);
+		cancel_delayed_work_sync(&smb->manage_work);
+		dev_pm_clear_wake_irq(smb->dev);
+	}
 }
 
 static void smb347_shutdown(struct i2c_client *client)

@@ -1242,11 +1242,13 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		inst->drain_active = false;
 		fallthrough;
 	case VENUS_DEC_STATE_SEEK:
+		venus_helper_drop_buf_refs(inst);
 		vdec_cancel_dst_buffers(inst);
 		break;
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
+		venus_helper_drop_buf_refs(inst);
 		venus_helper_free_dpb_bufs(inst);
 		break;
 	default:
@@ -1269,6 +1271,16 @@ static int vdec_stop_output(struct venus_inst *inst)
 		inst->codec_state = VENUS_DEC_STATE_SEEK;
 		break;
 	case VENUS_DEC_STATE_INIT:
+		/*
+		 * Here the firmware answers the flush with the stream format
+		 * first. vdec_event_change() needs inst->lock for that, and the
+		 * flush done message comes in behind it: waiting for it with the
+		 * lock held always ran into the one second timeout.
+		 */
+		mutex_unlock(&inst->lock);
+		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		mutex_lock(&inst->lock);
+		break;
 	case VENUS_DEC_STATE_CAPTURE_SETUP:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
 		break;
@@ -1361,9 +1373,11 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		if (!list_empty(&inst->registeredbufs))
 			list_del_init(&buf->reg_list);
+		list_del_init(&buf->ref_list);
+	}
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1761,6 +1775,16 @@ static int vdec_close(struct file *file)
 
 	vdec_pm_get(inst);
 	cancel_work_sync(&inst->delayed_process_work);
+
+	/*
+	 * The firmware session opens with the first REQBUFS but is released
+	 * with the last buffer that was used. Closed before any buffer got
+	 * there, it stayed open in the firmware, which refuses new sessions
+	 * after eight of them until the next boot.
+	 */
+	if (!inst->buf_count && inst->state != INST_UNINIT)
+		vdec_session_release(inst);
+
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);

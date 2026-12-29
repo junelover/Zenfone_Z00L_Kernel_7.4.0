@@ -17,6 +17,7 @@
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
+#include <linux/power_supply.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -1961,6 +1962,65 @@ static int ci_udc_vbus_draw(struct usb_gadget *_gadget, unsigned ma)
 	return -ENOTSUPP;
 }
 
+/* Tell the charger that a computer is supplying us, so 500 mA is all it may take. */
+static void ci_udc_host_work(struct work_struct *work)
+{
+	struct ci_hdrc *ci = container_of(work, struct ci_hdrc, host_work);
+	union power_supply_propval val = { .intval = 500000 };
+	struct power_supply *psy;
+
+	psy = power_supply_get_by_reference(dev_fwnode(ci->dev->parent), "power-supplies");
+	if (IS_ERR_OR_NULL(psy))
+		return;
+	power_supply_set_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
+	power_supply_put(psy);
+}
+
+/*
+ * With only an ID pin the controller cannot see the cable being pulled out, but the charger does.
+ * Without this the gadget stays configured, and what the user allowed one computer would hold for
+ * the next.
+ */
+static void ci_udc_supply_work(struct work_struct *work)
+{
+	struct ci_hdrc *ci = container_of(work, struct ci_hdrc, supply_work.work);
+	union power_supply_propval val;
+	struct power_supply *psy;
+	int ret;
+
+	psy = power_supply_get_by_reference(dev_fwnode(ci->dev->parent), "power-supplies");
+	if (IS_ERR_OR_NULL(psy))
+		return;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	power_supply_put(psy);
+	if (ret)
+		return;
+
+	/* A role switch holds the mutex and waits for this work. */
+	if (!mutex_trylock(&ci->mutex)) {
+		schedule_delayed_work(&ci->supply_work, HZ / 5);
+		return;
+	}
+	if (ci->role == CI_ROLE_GADGET && !!val.intval != !!ci->vbus_active) {
+		if (val.intval)
+			usb_gadget_vbus_connect(&ci->gadget);
+		else
+			usb_gadget_vbus_disconnect(&ci->gadget);
+	}
+	mutex_unlock(&ci->mutex);
+}
+
+static int ci_udc_supply_changed(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct ci_hdrc *ci = container_of(nb, struct ci_hdrc, supply_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && psy->desc->type == POWER_SUPPLY_TYPE_USB)
+		mod_delayed_work(system_wq, &ci->supply_work, 0);
+
+	return NOTIFY_OK;
+}
+
 static int ci_udc_selfpowered(struct usb_gadget *_gadget, int is_on)
 {
 	struct ci_hdrc *ci = container_of(_gadget, struct ci_hdrc, gadget);
@@ -2248,6 +2308,7 @@ static irqreturn_t udc_irq(struct ci_hdrc *ci)
 			 * or an unplugged cable ends it (USBi_SLI).
 			 */
 			__pm_stay_awake(ci->host_ws);
+			schedule_work(&ci->host_work);
 			ci->gadget.speed = hw_port_is_high_speed(ci) ?
 				USB_SPEED_HIGH : USB_SPEED_FULL;
 			if (ci->usb_phy)
@@ -2346,15 +2407,26 @@ static int udc_start(struct ci_hdrc *ci)
 
 	/* Optional: the pm calls accept NULL. */
 	ci->host_ws = wakeup_source_register(dev, "usb-host");
+	INIT_WORK(&ci->host_work, ci_udc_host_work);
+	INIT_DELAYED_WORK(&ci->supply_work, ci_udc_supply_work);
 
 	retval = usb_add_gadget_udc(dev, &ci->gadget);
 	if (retval)
 		goto unregister_ws;
 
 	ci_udc_enable_vbus_irq(ci, true);
+
+	if (device_property_present(ci->dev->parent, "power-supplies")) {
+		ci->supply_nb.notifier_call = ci_udc_supply_changed;
+		if (power_supply_reg_notifier(&ci->supply_nb))
+			ci->supply_nb.notifier_call = NULL;
+		/* The cable is taken as connected at first; correct that if there is none. */
+		schedule_delayed_work(&ci->supply_work, 3 * HZ);
+	}
 	return retval;
 
 unregister_ws:
+	cancel_work_sync(&ci->host_work);
 	wakeup_source_unregister(ci->host_ws);
 	ci->host_ws = NULL;
 	destroy_eps(ci);
@@ -2372,7 +2444,11 @@ free_qh_pool:
 static void udc_stop(struct ci_hdrc *ci)
 {
 	ci_udc_enable_vbus_irq(ci, false);
+	if (ci->supply_nb.notifier_call)
+		power_supply_unreg_notifier(&ci->supply_nb);
+	cancel_delayed_work_sync(&ci->supply_work);
 	usb_del_gadget_udc(&ci->gadget);
+	cancel_work_sync(&ci->host_work);
 	ci->vbus_active = 0;
 	wakeup_source_unregister(ci->host_ws);
 	ci->host_ws = NULL;
@@ -2433,7 +2509,7 @@ int ci_hdrc_gadget_init(struct ci_hdrc *ci)
 	if (!hw_read(ci, CAP_DCCPARAMS, DCCPARAMS_DC))
 		return -ENXIO;
 
-	rdrv = devm_kzalloc(ci->dev, sizeof(*rdrv), GFP_KERNEL);
+	rdrv = devm_kzalloc_obj(ci->dev, *rdrv);
 	if (!rdrv)
 		return -ENOMEM;
 

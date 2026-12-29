@@ -495,6 +495,26 @@ void venus_helper_get_ts_metadata(struct venus_inst *inst, u64 timestamp_us,
 }
 EXPORT_SYMBOL_GPL(venus_helper_get_ts_metadata);
 
+/*
+ * The bitstream is written by the CPU through a cached mapping that stays
+ * mapped between buffers, and vb2 leaves the caches of an imported dma-buf to
+ * its exporter. Venus on msm8916 is not coherent: write back what it is about
+ * to read, or it decodes stale memory. The pages behind the address are not
+ * contiguous, so go page by page.
+ */
+static void sync_bitstream_for_device(struct venus_inst *inst, dma_addr_t addr,
+				      u32 len)
+{
+	while (len) {
+		u32 chunk = min_t(u32, len, PAGE_SIZE - offset_in_page(addr));
+
+		dma_sync_single_for_device(inst->core->dev, addr, chunk,
+					   DMA_TO_DEVICE);
+		addr += chunk;
+		len -= chunk;
+	}
+}
+
 static int
 session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
@@ -524,6 +544,12 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		 */
 		if (fdata.filled_len >= fdata.offset)
 			fdata.filled_len -= fdata.offset;
+
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    vb->memory == VB2_MEMORY_DMABUF)
+			sync_bitstream_for_device(inst,
+						  fdata.device_addr + fdata.offset,
+						  fdata.filled_len);
 
 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
 			fdata.flags |= HFI_BUFFERFLAG_EOS;
@@ -1407,6 +1433,23 @@ void venus_helper_acquire_buf_ref(struct vb2_v4l2_buffer *vbuf)
 }
 EXPORT_SYMBOL_GPL(venus_helper_acquire_buf_ref);
 
+/*
+ * The firmware lets go of every reference before it reports a flush as done.
+ * What waited here for that belongs to userspace again after streamoff, and
+ * must not reach the firmware later.
+ */
+void venus_helper_drop_buf_refs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list)
+		list_del_init(&buf->ref_list);
+
+	list_for_each_entry(buf, &inst->registeredbufs, reg_list)
+		buf->flags &= ~HFI_BUFFERFLAG_READONLY;
+}
+EXPORT_SYMBOL_GPL(venus_helper_drop_buf_refs);
+
 static int is_buf_refed(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
@@ -1458,6 +1501,8 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	buf->flags = 0;
+	INIT_LIST_HEAD(&buf->ref_list);
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);

@@ -38,9 +38,10 @@ int wcn36xx_pmc_enter_bmps_state(struct wcn36xx *wcn,
 		 * driver is trying to enter bmps before first beacon was
 		 * received just after auth complete
 		 */
-		wcn36xx_err("Can not enter BMPS!\n");
+		wcn36xx_dbg(WCN36XX_DBG_PMC, "Can not enter BMPS yet\n");
 
 		if (vif_priv->bmps_fail_ct++ == WCN36XX_BMPS_FAIL_THREHOLD) {
+			wcn36xx_err("Can not enter BMPS!\n");
 			ieee80211_connection_loss(vif);
 			vif_priv->bmps_fail_ct = 0;
 		}

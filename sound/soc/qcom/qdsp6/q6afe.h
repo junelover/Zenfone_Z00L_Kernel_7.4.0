@@ -235,6 +235,18 @@ struct q6afe_usb_cfg {
 	u16	num_channels;
 };
 
+/**
+ * struct q6afe_int_bt_cfg - internal Bluetooth port (SCO) configuration
+ * @sample_rate: 8000 or 16000
+ * @bit_width: 16
+ * @num_channels: 1 or 2
+ */
+struct q6afe_int_bt_cfg {
+	u32	sample_rate;
+	u16	bit_width;
+	u16	num_channels;
+};
+
 struct q6afe_port_config {
 	struct q6afe_hdmi_cfg hdmi;
 	struct q6afe_slim_cfg slim;
@@ -242,6 +254,7 @@ struct q6afe_port_config {
 	struct q6afe_tdm_cfg tdm;
 	struct q6afe_cdc_dma_cfg dma_cfg;
 	struct q6afe_usb_cfg usb_audio;
+	struct q6afe_int_bt_cfg int_bt;
 };
 
 struct q6afe_port;
@@ -253,6 +266,8 @@ void q6afe_port_put(struct q6afe_port *port);
 int q6afe_get_port_id(int index);
 void q6afe_usb_port_prepare(struct q6afe_port *port,
 			    struct q6afe_usb_cfg *cfg);
+void q6afe_int_bt_port_prepare(struct q6afe_port *port,
+			       struct q6afe_int_bt_cfg *cfg);
 void q6afe_hdmi_port_prepare(struct q6afe_port *port,
 			    struct q6afe_hdmi_cfg *cfg);
 void q6afe_slim_port_prepare(struct q6afe_port *port,

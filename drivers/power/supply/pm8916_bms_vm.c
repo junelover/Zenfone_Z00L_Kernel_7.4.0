@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/iio/consumer.h>
+#include <linux/math64.h>
 #include <linux/timekeeping.h>
 
 #define PM8916_PERPH_TYPE 0x04
@@ -22,8 +23,6 @@
 #define PM8916_SEC_MAGIC 0xA5
 
 #define PM8916_BMS_VM_STATUS1 0x08
-#define PM8916_BMS_VM_FSM_STATE(x) (((x) & 0b00111000) >> 3)
-#define PM8916_BMS_VM_FSM_STATE_S2 0x2
 
 #define PM8916_BMS_VM_MODE_CTL 0x40
 #define PM8916_BMS_VM_MODE_FORCE_S3 (BIT(0) | BIT(1))
@@ -53,7 +52,16 @@ struct pm8916_bms_vm_battery {
 	unsigned int last_ocv;
 	time64_t last_ocv_time;
 	unsigned int vbat_now;
-	unsigned int fake_ocv;
+	struct iio_channel *ref_625;	/* VADC references for the voltage calibration, optional */
+	struct iio_channel *ref_1250;
+	int cal_625_uv;			/* what the VADC makes of 625 mV and 1250 mV */
+	int cal_1250_uv;
+	u16 ocv_raw;
+	int charge;			/* 0.001 % */
+	int rbatt_mohm;
+	time64_t last_update;		/* boot time: counts suspend */
+	time64_t suspended_at;
+	int slept_s;
 	struct iio_channel *therm;	/* MPOS: battery NTC on the PMIC VADC, optional */
 };
 
@@ -117,6 +125,142 @@ static int pm8916_bms_vm_read_temp(struct pm8916_bms_vm_battery *bat, int *decid
 	return 0;
 }
 
+#define PM8916_VADC_OFFSET 0x6000
+#define PM8916_VADC_NV_PER_BIT 97656
+#define PM8916_VBAT_DIV 3
+#define PM8916_FULL 100000	/* 100 % */
+#define PM8916_MAX_DISCHARGE_MA 1500
+#define PM8916_MAX_CHARGE_MA 2000
+#define PM8916_SLEEP_MA 15
+#define PM8916_EMPTY_MARGIN_UV 150000
+
+static void pm8916_bms_vm_calibrate(struct pm8916_bms_vm_battery *bat)
+{
+	int lo, hi;
+
+	if (!bat->ref_625 || !bat->ref_1250)
+		return;
+	if (iio_read_channel_raw(bat->ref_625, &lo) < 0 ||
+	    iio_read_channel_raw(bat->ref_1250, &hi) < 0)
+		return;
+	lo = div_s64((s64)(lo - PM8916_VADC_OFFSET) * PM8916_VADC_NV_PER_BIT, 1000);
+	hi = div_s64((s64)(hi - PM8916_VADC_OFFSET) * PM8916_VADC_NV_PER_BIT, 1000);
+	/* Gain and offset are a few percent at most; anything else is a failed reading. */
+	if (abs(lo - 625000) > 40000 || abs(hi - lo - 625000) > 40000)
+		return;
+	bat->cal_625_uv = lo;
+	bat->cal_1250_uv = hi;
+}
+
+/* The OCV and FIFO registers hold the same kind of reading, so both need the calibration. */
+static int pm8916_bms_vm_raw_to_uv(struct pm8916_bms_vm_battery *bat, u16 raw)
+{
+	s64 uv = div_s64((s64)raw * PM8916_VADC_NV_PER_BIT, 1000);
+
+	uv = 625000 + div_s64((uv - bat->cal_625_uv) * 625000,
+			      bat->cal_1250_uv - bat->cal_625_uv);
+	return uv * PM8916_VBAT_DIV;
+}
+
+/* The table is sorted from full to empty. */
+static int pm8916_bms_vm_ocv_to_charge(const struct power_supply_battery_ocv_table *t, int len,
+				       int ocv)
+{
+	int i;
+
+	if (ocv >= t[0].ocv)
+		return t[0].capacity * 1000;
+	for (i = 1; i < len; i++)
+		if (ocv >= t[i].ocv)
+			return t[i].capacity * 1000 +
+			       div_s64((s64)(ocv - t[i].ocv) *
+				       (t[i - 1].capacity - t[i].capacity) * 1000,
+				       t[i - 1].ocv - t[i].ocv);
+	return t[len - 1].capacity * 1000;
+}
+
+static int pm8916_bms_vm_charge_to_ocv(const struct power_supply_battery_ocv_table *t, int len,
+				       int charge)
+{
+	int i;
+
+	if (charge >= t[0].capacity * 1000)
+		return t[0].ocv;
+	for (i = 1; i < len; i++)
+		if (charge >= t[i].capacity * 1000)
+			return t[i].ocv +
+			       div_s64((s64)(charge - t[i].capacity * 1000) *
+				       (t[i - 1].ocv - t[i].ocv),
+				       (t[i - 1].capacity - t[i].capacity) * 1000);
+	return t[len - 1].ocv;
+}
+
+/*
+ * There is no current sensor. The gap between the open-circuit voltage that belongs to the
+ * estimated charge and the measured voltage gives the current through the battery's resistance;
+ * the charge follows from it. An estimate that is too high sees too much current and comes down,
+ * one that is too low goes up, so it settles by itself. Whether a charger is plugged in does not
+ * matter: a weak port may supply less than the phone uses.
+ */
+static void pm8916_bms_vm_advance(struct pm8916_bms_vm_battery *bat, int vbat, int seconds)
+{
+	const struct power_supply_battery_ocv_table *t;
+	int len, step, ma, slept;
+
+	t = power_supply_find_ocv2cap_table(bat->info, 25, &len);
+	if (!t || len < 2)
+		return;
+
+	/* Awake readings say nothing about the current while suspended, unless it charged. */
+	slept = min(bat->slept_s, seconds);
+	bat->slept_s = 0;
+	if (vbat <= pm8916_bms_vm_charge_to_ocv(t, len, bat->charge)) {
+		bat->charge -= div_s64((s64)slept * PM8916_SLEEP_MA * PM8916_FULL,
+				       bat->info->charge_full_design_uah / 1000 * 3600);
+		seconds -= slept;
+	}
+
+	for (; seconds > 0; seconds -= step) {
+		step = min(seconds, 60);
+		ma = (pm8916_bms_vm_charge_to_ocv(t, len, bat->charge) - vbat) / bat->rbatt_mohm;
+		ma = clamp(ma, -PM8916_MAX_CHARGE_MA, PM8916_MAX_DISCHARGE_MA);
+		bat->charge -= div_s64((s64)ma * step * PM8916_FULL,
+				       bat->info->charge_full_design_uah / 1000 * 3600);
+		bat->charge = clamp(bat->charge, 0, PM8916_FULL);
+	}
+
+	/*
+	 * Nearly empty whatever the estimate says: let Android shut down in time. Well below the
+	 * design minimum, which a half full battery can touch under a heavy load.
+	 */
+	if (vbat < bat->info->voltage_min_design_uv - PM8916_EMPTY_MARGIN_UV)
+		bat->charge = max(min(bat->charge, 5000) - 1000, 0);
+}
+
+/*
+ * Takes over the voltage the hardware measured at rest. It keeps the old value when it could not
+ * measure, which is the rule for a short suspend, so only a changed one is news. After a short
+ * rest the battery has not settled yet: count it by the time it had.
+ */
+static void pm8916_bms_vm_take_ocv(struct pm8916_bms_vm_battery *bat, u16 raw, int rested_s)
+{
+	const struct power_supply_battery_ocv_table *t;
+	int len, charge;
+
+	if (raw == bat->ocv_raw)
+		return;
+	bat->ocv_raw = raw;
+	bat->last_ocv = pm8916_bms_vm_raw_to_uv(bat, raw);
+	bat->last_ocv_time = ktime_get_seconds();
+
+	t = power_supply_find_ocv2cap_table(bat->info, 25, &len);
+	if (!t || len < 2)
+		return;
+	charge = pm8916_bms_vm_ocv_to_charge(t, len, bat->last_ocv);
+	rested_s = clamp(rested_s, 0, 600);
+	bat->charge += div_s64((s64)(charge - bat->charge) * rested_s, 600);
+}
+
 static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 					      enum power_supply_property psp,
 					      union power_supply_propval *val)
@@ -131,6 +275,11 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 
 		if (supplied < 0 && supplied != -ENODEV)
 			return supplied;
+		/* The charger knows when it is done, or paused for the temperature. */
+		else if (supplied > 0 && !power_supply_get_property_from_supplier(psy, psp, val) &&
+			 (val->intval == POWER_SUPPLY_STATUS_FULL ||
+			  val->intval == POWER_SUPPLY_STATUS_NOT_CHARGING))
+			return 0;
 		else if (supplied && supplied != -ENODEV)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else
@@ -166,7 +315,7 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 		return 0;
 
 	case POWER_SUPPLY_PROP_CAPACITY:
-		val->intval = power_supply_batinfo_ocv2cap(info, bat->fake_ocv, 20);
+		val->intval = DIV_ROUND_CLOSEST(bat->charge, 1000);
 		return 0;
 
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -201,69 +350,27 @@ static enum power_supply_property pm8916_bms_vm_battery_properties[] = {
 static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
 {
 	struct pm8916_bms_vm_battery *bat = data;
-	struct power_supply_battery_info *info = bat->info;
+	union power_supply_propval val;
 	u16 vbat_data[PM8916_BMS_VM_FIFO_COUNT];
-	int i, ret, delta = 0, loc_delta;
-	unsigned int tmp = 0;
-	int supplied;
+	time64_t now = ktime_get_boottime_seconds();
+	int i, ret, sum = 0;
 
 	ret = regmap_bulk_read(bat->regmap, bat->reg + PM8916_BMS_VM_BMS_FIFO_REG_0_LSB,
 			       &vbat_data, PM8916_BMS_VM_FIFO_COUNT * 2);
 	if (ret)
 		return IRQ_HANDLED;
 
-	/* We assume that we don't charge if no charger is present */
-	supplied = power_supply_am_i_supplied(bat->battery);
-	if (supplied == -ENODEV)
-		supplied = 0;
-	else if (supplied < 0)
-		return IRQ_HANDLED;
+	for (i = 0; i < PM8916_BMS_VM_FIFO_COUNT; i++)
+		sum += pm8916_bms_vm_raw_to_uv(bat, vbat_data[i]);
+	bat->vbat_now = sum / PM8916_BMS_VM_FIFO_COUNT;
 
-	for (i = 0; i < PM8916_BMS_VM_FIFO_COUNT; i++) {
-		tmp = vbat_data[i] * 300 - 100000;
-
-		loc_delta = tmp - bat->vbat_now;
-		delta += loc_delta;
-		bat->vbat_now = tmp;
-	}
-
-	/*
-	 * The VM-BMS hardware only collects voltage data and the software
-	 * has to process it to calculate the OCV and SoC. Hardware provides
-	 * up to 8 averaged measurements for software to take in account.
-	 *
-	 * NOTE: Since VM-BMS is mostly implemented in software, OCV needs to be estimated.
-	 * This driver makes some assumptions to estimate OCV from averaged VBAT measurements
-	 * and initial OCV measurements taken on boot or while in suspend:
-	 *
-	 *  - When charger is online, ocv can only increase.
-	 *  - When charger is offline, ocv can only decrease and ocv > vbat.
-	 *  - ocv can't change more than 0.025v between the measurements.
-	 *  - When charger is in CV mode (vbat = const vbat-max), ocv increases by
-	 *    0.004v every measurement until it reaches vbat.
-	 *
-	 * Those assumptions give somewhat realistic estimation of ocv and capacity, though
-	 * in some worst case scenarios it will perform poorly.
-	 * Ideally proper BMS algorithm should be implemented in userspace.
-	 */
-
-	if ((supplied && delta > 0) || (!supplied && delta < 0))
-		if (abs(delta) < 25000) /* 0.025v */
-			bat->fake_ocv += delta;
-
-	if (!supplied && bat->fake_ocv < bat->vbat_now)
-		bat->fake_ocv = bat->vbat_now;
+	pm8916_bms_vm_advance(bat, bat->vbat_now, now - bat->last_update);
+	if (!power_supply_get_property_from_supplier(bat->battery, POWER_SUPPLY_PROP_STATUS, &val) &&
+	    val.intval == POWER_SUPPLY_STATUS_FULL)
+		bat->charge = PM8916_FULL;
+	bat->last_update = now;
 
 	regmap_write(bat->regmap, bat->reg + PM8916_BMS_VM_STATUS1, 0);
-	regmap_read(bat->regmap, bat->reg + PM8916_BMS_VM_STATUS1, &tmp);
-
-	if (PM8916_BMS_VM_FSM_STATE(tmp) == PM8916_BMS_VM_FSM_STATE_S2 &&
-	    bat->fake_ocv < bat->vbat_now - 10000 /* 0.01v */) {
-		bat->fake_ocv += 4000; /* 0.004v */
-	}
-
-	if (supplied && bat->fake_ocv > info->voltage_max_design_uv)
-		bat->fake_ocv = info->voltage_max_design_uv;
 
 	power_supply_changed(bat->battery);
 
@@ -284,9 +391,10 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 	struct pm8916_bms_vm_battery *bat;
 	struct power_supply_config psy_cfg = {};
 	int ret, irq;
-	unsigned int tmp;
+	unsigned int tmp = 0;
+	u16 boot_ocv;
 
-	bat = devm_kzalloc(dev, sizeof(*bat), GFP_KERNEL);
+	bat = devm_kzalloc_obj(dev, *bat);
 	if (!bat)
 		return -ENOMEM;
 
@@ -329,10 +437,7 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 	if (ret)
 		goto comm_error;
 
-	bat->last_ocv_time = ktime_get_seconds();
-	bat->last_ocv = tmp * 300;
-	bat->vbat_now = bat->last_ocv;
-	bat->fake_ocv = bat->last_ocv;
+	boot_ocv = tmp;
 
 	bat->therm = devm_iio_channel_get(dev, "batt_therm");
 	if (IS_ERR(bat->therm)) {
@@ -341,6 +446,17 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 		dev_warn(dev, "no battery thermistor channel (%ld)\n", PTR_ERR(bat->therm));
 		bat->therm = NULL;
 	}
+
+	/* Uncalibrated until the references are read: nominal gain, the usual offset. */
+	bat->cal_625_uv = 636000;
+	bat->cal_1250_uv = 1259000;
+	bat->ref_625 = devm_iio_channel_get(dev, "ref_625mv");
+	if (IS_ERR(bat->ref_625))
+		bat->ref_625 = NULL;
+	bat->ref_1250 = devm_iio_channel_get(dev, "ref_1250mv");
+	if (IS_ERR(bat->ref_1250))
+		bat->ref_1250 = NULL;
+	pm8916_bms_vm_calibrate(bat);
 
 	psy_cfg.drv_data = bat;
 	psy_cfg.fwnode = dev_fwnode(dev);
@@ -352,6 +468,17 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 	ret = power_supply_get_battery_info(bat->battery, &bat->info);
 	if (ret)
 		return dev_err_probe(dev, ret, "Unable to get battery info\n");
+
+	bat->rbatt_mohm = bat->info->factory_internal_resistance_uohm / 1000;
+	if (bat->rbatt_mohm <= 0)
+		bat->rbatt_mohm = 250;
+	if (bat->info->charge_full_design_uah < 100000)
+		return dev_err_probe(dev, -EINVAL, "No battery capacity given\n");
+
+	/* Measured by the hardware at power-on, before the load of the boot. */
+	pm8916_bms_vm_take_ocv(bat, boot_ocv, 600);
+	bat->vbat_now = bat->last_ocv;
+	bat->last_update = ktime_get_boottime_seconds();
 
 	irq = platform_get_irq_byname(pdev, "fifo");
 	if (irq < 0)
@@ -374,6 +501,8 @@ static int pm8916_bms_vm_battery_suspend(struct platform_device *pdev, pm_messag
 {
 	struct pm8916_bms_vm_battery *bat = platform_get_drvdata(pdev);
 	int ret;
+
+	bat->suspended_at = ktime_get_boottime_seconds();
 
 	/*
 	 * Due to a hardware quirk the FSM doesn't switch states normally.
@@ -401,14 +530,14 @@ static int pm8916_bms_vm_battery_resume(struct platform_device *pdev)
 {
 	struct pm8916_bms_vm_battery *bat = platform_get_drvdata(pdev);
 	int ret;
-	unsigned int tmp;
+	int slept = ktime_get_boottime_seconds() - bat->suspended_at;
+	u16 raw;
 
+	bat->slept_s += slept;
 	ret = regmap_bulk_read(bat->regmap,
-			       bat->reg + PM8916_BMS_VM_S3_S7_OCV_DATA0, &tmp, 2);
-
-	bat->last_ocv_time = ktime_get_seconds();
-	bat->last_ocv = tmp * 300;
-	bat->fake_ocv = bat->last_ocv;
+			       bat->reg + PM8916_BMS_VM_S3_S7_OCV_DATA0, &raw, 2);
+	if (!ret)
+		pm8916_bms_vm_take_ocv(bat, raw, slept);
 
 	ret = regmap_write(bat->regmap,
 			   bat->reg + PM8916_SEC_ACCESS, PM8916_SEC_MAGIC);
