@@ -9,7 +9,7 @@ branch `wip/msm8916/7.4-rc1`, moved to the final Linux 7.4 release, with the
 hardware support and fixes the Z00L needs on top.
 
 > **Status: in development.** Work is still going on. It is meant for testing and
-> development, not for everyday use.
+> development, not for everyday use yet.
 
 ## Hardware
 
