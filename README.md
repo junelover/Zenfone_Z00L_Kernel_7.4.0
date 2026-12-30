@@ -11,37 +11,65 @@ hardware support and fixes the Z00L needs on top.
 > **Status: in development.** Work is still going on. It is meant for testing and
 > development, not for everyday use.
 
-## What works
+## Hardware
+
+Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
+
+### Supported
 
 | Part | State |
 | --- | --- |
-| Display (both 720p panel types) and touchscreen | Driver included, in use on one of the two panels |
+| Processor, frequency scaling, deep sleep | Working |
+| Display (720p, two panel types) | Working on the CPT 5.5" OTM1284A panel; the driver for the other type is included, untested |
+| Touchscreen (FocalTech FT5x06), keys below the screen, double tap to wake | Working |
 | Graphics (Adreno 306, freedreno) | Working |
-| Wi-Fi | Working |
-| Sound | Working |
-| Rear camera (Toshiba T4K37), autofocus, flash, laser distance sensor | Working |
-| Front camera (OV5670) | Working, colours still being tuned |
-| Hardware video encoder (Venus) | Working |
-| Hardware video decoder (Venus) | Working |
-| Battery, charging, temperature control | Working |
-| Notification LED | Working |
-| USB to a computer (adb) | Working |
-| Bluetooth (A2DP music) | Working |
-| Bluetooth headset microphone (SCO) | Driver included, not tested yet |
-| USB OTG, USB audio | Driver included, not tested yet |
-| exFAT and NTFS | Turned on, not tested yet |
+| Internal storage and microSD card | Working |
+| Wi-Fi 2.4 GHz (WCN3620) | Working |
+| Bluetooth: music, headset microphone | Working |
+| Mobile data (LTE) | Working over QMI, with a SIM in either slot; needs a data service in the ROM. LTE on one slot at a time |
+| Loudspeaker, earpiece, microphone | Working |
+| Headphone jack, headset microphone and buttons | Working |
+| Rear camera (Toshiba T4K37) with autofocus (DW9714) | Working |
+| Flash (SKY81296) and laser distance sensor (VL6180X) | Working |
+| Front camera (OmniVision OV5670) | Working, picture quality still being tuned |
+| Hardware video encoder and decoder (Venus, H.264) | Working |
+| Motion sensor and gyroscope (MPU6515), compass (AK09911) | Working |
+| Light and proximity sensor (CM36686 / VCNL4040) | Working |
+| Vibration, notification LED, volume and power keys | Working |
+| Battery level, charging (SMB358), temperature control | Working |
+| USB to a computer (adb, file transfer) | Working |
+| USB OTG storage: FAT32, exFAT, NTFS | Working |
+| USB sound cards and headsets | Driver included, not fully tested |
+
+### Not supported
+
+| Part | State |
+| --- | --- |
+| Phone calls | No sound path for calls between modem and codec |
+| SMS | Untested, MPOS has no service for it |
+| GPS | Not set up, no driver or service in use |
+| FM radio | No driver |
+| Second microphone (noise cancelling) | Gave no signal on the test phone, cause unknown |
+| Video codecs other than H.264 in hardware | Not used, played in software |
+| ZE550KL / Z00LD with the Snapdragon 615 (MSM8939) | Not supported yet, this kernel does not start on it |
 
 ## What was changed
 
 - **Display and graphics:** the CPT 5.5" OTM1284A panel, and fixes for the MSM
   display, DSI and Adreno 306 drivers, including the GPU's memory clock.
+- **Touch:** the keys below the screen wait for a short press, so a swipe up from
+  the bottom edge is a swipe and no key press.
 - **Cameras:** a new driver for the Toshiba T4K37 sensor and the SKY81296 flash
-  LEDs, and changes to CAMSS and the VL6180 laser sensor.
+  LEDs, changes to CAMSS and the VL6180 laser sensor, and an end to the camera
+  interrupt storm (about 200,000 a second).
 - **Video:** fixes for the Venus firmware loading, buffers, encoder and decoder.
 - **Sound, Wi-Fi and Bluetooth:** fixes for the codec, QDSP6 and WCNSS drivers, and
-  the SCO audio link for Bluetooth headsets.
-- **Power:** battery readings, charging limits by battery temperature, a
-  temperature sensor interrupt storm, and USB while the phone sleeps.
+  the SCO audio link for Bluetooth headsets. Headphones and headsets are told
+  apart reliably, without phantom button presses.
+- **Sensors:** the motion sensor's axes match the way it is mounted.
+- **Power:** battery readings, charging limits by battery temperature, ASUS's
+  end-of-charge current, a temperature sensor interrupt storm, and USB while the
+  phone sleeps.
 - **Safety:** the phone restarts by itself 10 seconds after a kernel crash or a
   lock-up.
 
@@ -61,9 +89,10 @@ The result is `../kernel-out/Image.gz-dtb`: the kernel with the Z00L device tree
 appended. Set `KOUT` for another output folder and `JOBS` for the number of
 parallel jobs.
 
-Firmware files belong to their owners and are not included. To build the GPU
-microcode into the kernel, set `FIRMWARE_DIR` to a folder that holds
-`qcom/a300_pm4.fw` and `qcom/a300_pfp.fw`.
+The graphics firmware in [mpos/firmware](mpos/firmware/README.md) is built in. The
+Wi-Fi, Bluetooth, modem and video firmware belongs to ASUS and Qualcomm and is not
+included: every Z00L already has it, and that page says where. The script
+`mpos/firmware/get-wifi-nv.sh` takes the Wi-Fi calibration from your phone.
 
 ## Starting it
 
@@ -83,9 +112,13 @@ The Linux kernel is licensed under the GNU General Public License version 2
 only, with the Linux syscall exception. See [LICENSE](LICENSE), [COPYING](COPYING)
 and the `LICENSES` folder. Individual files name their own licence and authors.
 
+The files in `mpos/firmware/qcom` are not under the GPL: see
+[LICENSE.qcom](mpos/firmware/qcom/LICENSE.qcom).
+
 ## Credits
 
 - The Linux kernel developers
 - The [msm8916-mainline](https://github.com/msm8916-mainline) project
+- The linux-firmware project, for the graphics firmware
 - ASUS, for the published kernel source of the ZenFone 2 Laser
 - The Android Open Source Project, for `mpos/android-base.config`

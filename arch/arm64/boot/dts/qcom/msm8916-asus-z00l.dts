@@ -18,8 +18,7 @@
 	/*
 	 * MPOS: ZE550KL 3000 mAh pack. OCV table is the 25 C column of ASUS's
 	 * pc-temp-ocv-lut (ASUS-ZE550KL-3000mah-NVT+ATL.dtsi, stock kernel).
-	 * No constant-charge-* properties on purpose: the SMB358 keeps its
-	 * factory (OTP) charge current/voltage settings.
+	 * Charge voltage and end-of-charge current are ASUS's own values.
 	 */
 	battery: battery {
 		compatible = "simple-battery";
@@ -29,6 +28,7 @@
 		/* Stock charges with up to 2 A; gentler, as the supplies hardly give more. */
 		constant-charge-current-max-microamp = <1300000>;
 		constant-charge-voltage-max-microvolt = <4380000>;
+		charge-term-current-microamp = <80000>;
 		/* Measured on the phone: 0.21 V for 0.53 A, contacts and wiring included. */
 		factory-internal-resistance-micro-ohms = <390000>;
 
@@ -192,16 +192,17 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&imu_default>;
 
-		mount-matrix = "1",  "0", "0",
-			       "0", "-1", "0",
-			       "0",  "0", "1";
+		/* On the back side of the board: X and Z are reversed. */
+		mount-matrix = "-1", "0",  "0",
+			        "0", "1",  "0",
+			        "0", "0", "-1";
 	};
 };
 
 /*
  * MPOS: SMB358 charger at 0x6a on BLSP1 QUP4 (stock: qcom,smb358-charger).
  * GPIO 20 is the charger's INOK (input power good) line, used here to notice
- * plug/unplug. Charging is left to the chip's OTP current/voltage settings.
+ * plug/unplug.
  */
 &blsp_i2c4 {
 	status = "okay";

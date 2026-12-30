@@ -75,6 +75,7 @@
 #define VFE_0_IRQ_STATUS_1		0x03c
 #define VFE_0_IRQ_STATUS_1_VIOLATION			BIT(7)
 #define VFE_0_IRQ_STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
+#define VFE_0_IRQ_STATUS_1_IMAGE_MASTERS_BUS_OVERFLOW	GENMASK(15, 9)
 #define VFE_0_IRQ_STATUS_1_RDIn_SOF(n)			BIT((n) + 29)
 
 #define VFE_0_IRQ_COMPOSITE_MASK_0	0x40
@@ -892,7 +893,7 @@ static void vfe_violation_read(struct vfe_device *vfe)
 static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
-	u32 value0, value1;
+	u32 value0, value1, overflow;
 	int i, j;
 
 	vfe->res->hw_ops->isr_read(vfe, &value0, &value1);
@@ -908,6 +909,20 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 
 	if (value1 & VFE_0_IRQ_STATUS_1_BUS_BDG_HALT_ACK)
 		vfe->isr_ops.halt_ack(vfe);
+
+	/*
+	 * An overflowed write master keeps its status bit set for as long as it
+	 * streams, although the frames arrive all the same: left enabled, the
+	 * interrupt comes back at once, some 200000 times a second. Once is
+	 * enough; it is enabled again with the next stream.
+	 */
+	overflow = value1 & VFE_0_IRQ_STATUS_1_IMAGE_MASTERS_BUS_OVERFLOW;
+	if (overflow) {
+		spin_lock(&vfe->output_lock);
+		vfe_reg_clr(vfe, VFE_0_IRQ_MASK_1, overflow);
+		spin_unlock(&vfe->output_lock);
+		dev_dbg(vfe->camss->dev, "VFE: bus overflow, status1 = 0x%08x\n", value1);
+	}
 
 	for (i = VFE_LINE_RDI0; i <= VFE_LINE_PIX; i++)
 		if (value0 & VFE_0_IRQ_STATUS_0_line_n_REG_UPDATE(i))

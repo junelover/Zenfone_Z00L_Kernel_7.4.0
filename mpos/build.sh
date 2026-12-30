@@ -5,11 +5,13 @@
 #
 # Needs clang/LLVM, bindgen, and Rust with its sources:
 #   rustup toolchain install 1.92.0 --profile minimal --component rust-src
-# FIRMWARE_DIR (optional): a folder with qcom/a300_pm4.fw and qcom/a300_pfp.fw to build in.
+# FIRMWARE_DIR: a folder with qcom/a300_pm4.fw and qcom/a300_pfp.fw to build in
+# (default mpos/firmware; set it to nothing to leave them out).
 # Set PATH, RUSTC, RUSTFMT and BINDGEN when they are not the default ones.
 set -euo pipefail
 SRC=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 KOUT=${KOUT:-$SRC/../kernel-out}
+FIRMWARE_DIR=${FIRMWARE_DIR-$SRC/mpos/firmware}
 mkdir -p "$KOUT"
 KOUT=$(cd "$KOUT" && pwd)
 MK=(make -C "$SRC" O="$KOUT" ARCH=arm64 LLVM=1

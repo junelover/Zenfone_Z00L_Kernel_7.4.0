@@ -1665,6 +1665,10 @@ static int smb347_usb_vbus_get_current_limit(struct regulator_dev *rdev)
 	if (ret < 0)
 		return ret;
 
+	/* SMB358 counts differently, see below. */
+	if (smb->id == SMB358)
+		return val & CFG_OTG_CURRENT_LIMIT_250mA ? 500000 : 250000;
+
 	/*
 	 * It's unknown what happens if this bit is unset due to lack of
 	 * access to the datasheet, assume it's limit-enable.

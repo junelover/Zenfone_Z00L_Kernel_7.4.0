@@ -16,6 +16,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -34,6 +35,7 @@
 #include <drm/drm_panel.h>
 
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define WORK_REGISTER_THRESHOLD		0x00
 #define WORK_REGISTER_REPORT_RATE	0x08
@@ -153,12 +155,21 @@ struct edt_ft5x06_ts_data {
 	/*
 	 * MPOS: capacitive keys below the display. A contact that starts at
 	 * y >= vkey_y_min becomes a key press of the nearest key (by x).
+	 * The press is held back until the finger lifts or has rested for
+	 * a while (EDT_VKEY_HOLD_MS): a finger that slides up from there is a swipe
+	 * from the bottom edge of the screen and never presses the key.
 	 */
 	int num_vkeys;
 	u32 vkey_codes[EDT_MAX_VKEYS];
 	u32 vkey_x[EDT_MAX_VKEYS];
 	u32 vkey_y_min;
 	s8 slot_vkey[16];	/* -1 none, -2 touch, >= 0 key */
+	bool vkey_sent[16];	/* the press was reported */
+	bool vkey_moved[16];	/* sliding: not a press */
+	u16 vkey_start_y[16];
+	unsigned long vkey_due[16];	/* jiffies: held long enough */
+	struct mutex vkey_lock;	/* slot state, ISR against vkey_work */
+	struct delayed_work vkey_work;
 
 	/*
 	 * MPOS: double-tap to wake. With wakeup_gesture set, the controller is
@@ -325,6 +336,46 @@ static const struct regmap_config edt_M06_i2c_regmap_config = {
 	.write = edt_M06_i2c_write,
 };
 
+/*
+ * MPOS: how long a finger rests on a key before it is pressed. The controller
+ * reports a finger on a key at one fixed y, EDT_VKEY_EDGE or more below the
+ * screen. Closer to the screen it is on the edge of the glass, where swipes
+ * start: these rest for up to 250 ms before they move.
+ */
+#define EDT_VKEY_HOLD_MS	250
+#define EDT_VKEY_EDGE_HOLD_MS	600
+#define EDT_VKEY_EDGE		45
+/* and how far it may move meanwhile */
+#define EDT_VKEY_SLOP		20
+
+static void edt_ft5x06_vkey_work(struct work_struct *work)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(work, struct edt_ft5x06_ts_data, vkey_work.work);
+	unsigned long now = jiffies, wait = 0;
+	int i;
+
+	guard(mutex)(&tsdata->vkey_lock);
+
+	for (i = 0; i < ARRAY_SIZE(tsdata->slot_vkey); i++) {
+		if (tsdata->slot_vkey[i] < 0 || tsdata->vkey_sent[i] ||
+		    tsdata->vkey_moved[i])
+			continue;
+		if (time_before(now, tsdata->vkey_due[i])) {
+			unsigned long left = tsdata->vkey_due[i] - now;
+
+			wait = wait ? min(wait, left) : left;
+			continue;
+		}
+		tsdata->vkey_sent[i] = true;
+		input_report_key(tsdata->input,
+				 tsdata->vkey_codes[tsdata->slot_vkey[i]], 1);
+	}
+	input_sync(tsdata->input);
+	if (wait)
+		mod_delayed_work(system_wq, &tsdata->vkey_work, wait);
+}
+
 static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 {
 	struct edt_ft5x06_ts_data *tsdata = dev_id;
@@ -355,8 +406,10 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	if (error) {
 		dev_err_ratelimited(dev, "Unable to fetch data, error: %d\n",
 				    error);
-		goto out;
+		return IRQ_HANDLED;
 	}
+
+	guard(mutex)(&tsdata->vkey_lock);
 
 	for (i = 0; i < tsdata->max_support_points; i++) {
 		u8 *buf = &rdbuf[i * tsdata->point_len + tsdata->tdata_offset];
@@ -393,14 +446,38 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 						    abs(x - (int)tsdata->vkey_x[best]))
 							best = k;
 					*st = best;
-					input_report_key(tsdata->input,
-							 tsdata->vkey_codes[best], 1);
+					tsdata->vkey_sent[id] = false;
+					tsdata->vkey_moved[id] = false;
+					tsdata->vkey_start_y[id] = y;
+					tsdata->vkey_due[id] = jiffies +
+						msecs_to_jiffies(y < tsdata->vkey_y_min + EDT_VKEY_EDGE ?
+								 EDT_VKEY_EDGE_HOLD_MS :
+								 EDT_VKEY_HOLD_MS);
+					/* it waits on for the others by itself */
+					mod_delayed_work(system_wq,
+							 &tsdata->vkey_work, 0);
 				} else {
 					*st = -2;
 				}
 			}
+			if (*st >= 0 && down && !tsdata->vkey_sent[id]) {
+				if (y + EDT_VKEY_SLOP < tsdata->vkey_start_y[id])
+					tsdata->vkey_moved[id] = true;
+				if (tsdata->vkey_moved[id] &&
+				    y < tsdata->vkey_y_min) {
+					/* a swipe: the touch starts at the edge */
+					*st = -2;
+					y = tsdata->vkey_y_min - 1;
+				}
+			}
 			if (*st >= 0) {
 				if (!down) {
+					if (!tsdata->vkey_sent[id] &&
+					    !tsdata->vkey_moved[id]) {
+						input_report_key(tsdata->input,
+								 tsdata->vkey_codes[*st], 1);
+						input_sync(tsdata->input);
+					}
 					input_report_key(tsdata->input,
 							 tsdata->vkey_codes[*st], 0);
 					*st = -1;
@@ -424,7 +501,6 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	input_mt_report_pointer_emulation(tsdata->input, true);
 	input_sync(tsdata->input);
 
-out:
 	return IRQ_HANDLED;
 }
 
@@ -649,6 +725,8 @@ static void edt_ft5x06_gesture_enter(struct edt_ft5x06_ts_data *tsdata)
 		dev_warn(dev, "failed to enter gesture mode\n");
 		return;
 	}
+	cancel_delayed_work_sync(&tsdata->vkey_work);
+	mutex_lock(&tsdata->vkey_lock);
 	/* Lift any finger still down, or the screen wakes to a stuck touch. */
 	for (i = 0; i < tsdata->max_support_points; i++) {
 		input_mt_slot(tsdata->input, i);
@@ -660,6 +738,7 @@ static void edt_ft5x06_gesture_enter(struct edt_ft5x06_ts_data *tsdata)
 	input_mt_report_pointer_emulation(tsdata->input, true);
 	input_sync(tsdata->input);
 	WRITE_ONCE(tsdata->gesture_active, true);
+	mutex_unlock(&tsdata->vkey_lock);
 	enable_irq_wake(tsdata->client->irq);
 }
 
@@ -1435,6 +1514,11 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	}
 
 	mutex_init(&tsdata->mutex);
+	mutex_init(&tsdata->vkey_lock);
+	error = devm_delayed_work_autocancel(&client->dev, &tsdata->vkey_work,
+					     edt_ft5x06_vkey_work);
+	if (error)
+		return error;
 	tsdata->client = client;
 	tsdata->input = input;
 	tsdata->factory_mode = false;

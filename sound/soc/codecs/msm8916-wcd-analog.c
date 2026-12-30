@@ -305,6 +305,8 @@ struct pm8916_wcd_analog_priv {
 	bool	mbhc_btn_enabled;
 	/* special event to detect accessory type */
 	int	mbhc_btn0_released;
+	bool	mbhc_btn0_pressed;
+	bool	has_buttons;
 	bool	detect_accessory_type;
 	struct clk *mclk;
 	struct snd_soc_component *component;
@@ -1162,6 +1164,18 @@ static irqreturn_t mbhc_btn_press_irq_handler(int irq, void *arg)
 	btn_result = snd_soc_component_read(component, CDC_A_MBHC_RESULT_1) &
 				  CDC_A_MBHC_RESULT_1_BTN_RESULT_MASK;
 
+	/*
+	 * While the plug slides in, its contacts look like any of the buttons;
+	 * the grounded ring of headphones looks like BTN_0 held down.
+	 */
+	if (priv->detect_accessory_type) {
+		if (!btn_result)
+			priv->mbhc_btn0_pressed = true;
+		return IRQ_HANDLED;
+	}
+	if (!priv->has_buttons)
+		return IRQ_HANDLED;
+
 	switch (btn_result) {
 	case 0xf:
 		snd_soc_jack_report(priv->jack, SND_JACK_BTN_4, btn_mask);
@@ -1176,10 +1190,7 @@ static irqreturn_t mbhc_btn_press_irq_handler(int irq, void *arg)
 		snd_soc_jack_report(priv->jack, SND_JACK_BTN_1, btn_mask);
 		break;
 	case 0x0:
-		/* handle BTN_0 specially for type detection */
-		if (!priv->detect_accessory_type)
-			snd_soc_jack_report(priv->jack,
-					    SND_JACK_BTN_0, btn_mask);
+		snd_soc_jack_report(priv->jack, SND_JACK_BTN_0, btn_mask);
 		break;
 	default:
 		dev_err(component->dev,
@@ -1188,6 +1199,38 @@ static irqreturn_t mbhc_btn_press_irq_handler(int irq, void *arg)
 	}
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * Headphones ground the microphone contact, which the button detection sees as
+ * BTN_0 going down as soon as it is started. A microphone doesn't do that. The
+ * detection is restarted for this once the plug sits still, until two results
+ * in a row agree.
+ */
+static bool pm8916_wcd_analog_has_mic(struct pm8916_wcd_analog_priv *priv)
+{
+	struct snd_soc_component *component = priv->component;
+	int i, last = -1;
+
+	for (i = 0; i < 6; i++) {
+		int mic;
+
+		snd_soc_component_update_bits(component, CDC_A_MBHC_FSM_CTL,
+					      CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN_MASK, 0);
+		msleep(20);
+		priv->mbhc_btn0_pressed = false;
+		snd_soc_component_update_bits(component, CDC_A_MBHC_FSM_CTL,
+					      CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN_MASK,
+					      CDC_A_MBHC_FSM_CTL_MBHC_FSM_EN);
+		msleep(100);
+		mic = !priv->mbhc_btn0_pressed;
+		dev_dbg(component->dev, "plug check %d: mic %d\n", i, mic);
+		if (mic == last)
+			break;
+		last = mic;
+	}
+
+	return last == 1;
 }
 
 static int pm8916_wcd_analog_switch_check(struct pm8916_wcd_analog_priv *priv, bool ins)
@@ -1210,16 +1253,12 @@ static int pm8916_wcd_analog_switch_check(struct pm8916_wcd_analog_priv *priv, b
 
 		pm8916_mbhc_configure_bias(priv, micbias_enabled);
 
-		/*
-		 * if only a btn0 press event is receive just before
-		 * insert event then its a 3 pole headphone else if
-		 * both press and release event received then its
-		 * a headset.
-		 */
-		if (priv->mbhc_btn0_released)
-			report = SND_JACK_HEADSET;
+		priv->detect_accessory_type = true;
+		if (priv->mbhc_btn_enabled)
+			priv->has_buttons = pm8916_wcd_analog_has_mic(priv);
 		else
-			report = SND_JACK_HEADPHONE;
+			priv->has_buttons = priv->mbhc_btn0_released;
+		report = priv->has_buttons ? SND_JACK_HEADSET : SND_JACK_HEADPHONE;
 
 		priv->detect_accessory_type = false;
 
@@ -1227,6 +1266,9 @@ static int pm8916_wcd_analog_switch_check(struct pm8916_wcd_analog_priv *priv, b
 		report = 0;
 		priv->detect_accessory_type = true;
 		priv->mbhc_btn0_released = false;
+		priv->has_buttons = false;
+		/* A button may look pressed when the plug is pulled. */
+		snd_soc_jack_report(priv->jack, 0, btn_mask);
 	}
 
 	return report;
@@ -1244,6 +1286,8 @@ static irqreturn_t pm8916_mbhc_switch_irq_handler(int irq, void *arg)
 		ins = true;
 
 	report = pm8916_wcd_analog_switch_check(priv, ins);
+	dev_info(component->dev, "jack: %s\n", !report ? "empty" :
+		 report == SND_JACK_HEADSET ? "headset with microphone" : "headphones");
 	snd_soc_jack_report(priv->jack, report, hs_jack_mask);
 
 	return IRQ_HANDLED;
