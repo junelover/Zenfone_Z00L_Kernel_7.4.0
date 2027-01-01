@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <linux/kernel.h>
 #include <media/videobuf2-dma-contig.h>
 #include <media/v4l2-mem2mem.h>
@@ -515,6 +516,32 @@ static void sync_bitstream_for_device(struct venus_inst *inst, dma_addr_t addr,
 	}
 }
 
+/*
+ * VC-1 simple and main profile (WMV3) have no start codes. Their settings and
+ * the picture size come in the 36 byte header of an RCV file, which the
+ * firmware only looks for in a buffer marked as codec config.
+ */
+#define VC1_RCV_HDR_LEN		36
+
+static bool is_vc1_rcv_header(struct venus_inst *inst, struct vb2_buffer *vb,
+			      u32 offset, u32 len)
+{
+	const u8 *p;
+
+	if (inst->session_type != VIDC_SESSION_TYPE_DEC ||
+	    inst->hfi_codec != HFI_VIDEO_CODEC_VC1 || len != VC1_RCV_HDR_LEN)
+		return false;
+
+	p = vb2_plane_vaddr(vb, 0);
+	if (!p)
+		return false;
+	p += offset;
+
+	return (p[3] == 0xc5 || p[3] == 0x85) &&
+	       get_unaligned_le32(p + 4) == 4 &&
+	       get_unaligned_le32(p + 20) == 12;
+}
+
 static int
 session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 {
@@ -544,6 +571,9 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		 */
 		if (fdata.filled_len >= fdata.offset)
 			fdata.filled_len -= fdata.offset;
+
+		if (is_vc1_rcv_header(inst, vb, fdata.offset, fdata.filled_len))
+			fdata.flags |= HFI_BUFFERFLAG_CODECCONFIG;
 
 		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
 		    vb->memory == VB2_MEMORY_DMABUF)

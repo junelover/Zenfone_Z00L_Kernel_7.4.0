@@ -463,6 +463,18 @@ static struct snd_soc_dai_driver q6dsp_audio_fe_dais[] = {
 		.id = INT_BT_SCO_TX,
 		.name = "INT_BT_SCO_TX",
 	}, {
+		.capture = {
+			.stream_name = "Internal FM Capture",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 2,
+			.rate_min =     48000,
+			.rate_max =     48000,
+		},
+		.id = INT_FM_TX,
+		.name = "INT_FM_TX",
+	}, {
 		.playback = {
 			.stream_name = "Tertiary MI2S Playback",
 			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_8000 |
@@ -806,7 +818,7 @@ struct snd_soc_dai_driver *q6dsp_audio_ports_set_config(struct device *dev,
 		case USB_RX:
 			q6dsp_audio_fe_dais[i].ops = cfg->q6usb_ops;
 			break;
-		case INT_BT_SCO_RX ... INT_BT_SCO_TX:
+		case INT_BT_SCO_RX ... INT_FM_TX:
 			q6dsp_audio_fe_dais[i].ops = cfg->q6bt_ops;
 			break;
 		default:

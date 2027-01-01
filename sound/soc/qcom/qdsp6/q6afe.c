@@ -89,6 +89,8 @@
 /* Bluetooth SCO between the QDSP6 and the WCNSS inside the SoC */
 #define AFE_PORT_ID_INTERNAL_BT_SCO_RX           0x3000
 #define AFE_PORT_ID_INTERNAL_BT_SCO_TX           0x3001
+/* FM radio, from the WCNSS to the QDSP6 */
+#define AFE_PORT_ID_INTERNAL_FM_TX               0x3005
 
 #define AFE_API_VERSION_SLIMBUS_CONFIG 0x1
 /* Clock set API version */
@@ -963,6 +965,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				INT_BT_SCO_RX, 1, 1},
 	[INT_BT_SCO_TX] = { AFE_PORT_ID_INTERNAL_BT_SCO_TX,
 				INT_BT_SCO_TX, 0, 1},
+	[INT_FM_TX] = { AFE_PORT_ID_INTERNAL_FM_TX,
+				INT_FM_TX, 0, 1},
 	[LPI_MI2S_RX_0] = { AFE_PORT_ID_INT0_MI2S_RX,
 				LPI_MI2S_RX_0, 1, 1},
 	[LPI_MI2S_TX_0] = { AFE_PORT_ID_INT0_MI2S_TX,
@@ -1894,6 +1898,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		break;
 	case AFE_PORT_ID_INTERNAL_BT_SCO_RX:
 	case AFE_PORT_ID_INTERNAL_BT_SCO_TX:
+	case AFE_PORT_ID_INTERNAL_FM_TX:
 		cfg_type = AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG;
 		break;
 	default:

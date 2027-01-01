@@ -470,6 +470,9 @@ struct venus_inst {
 	struct venus_core *core;
 	struct clock_data clk_data;
 	struct list_head dpbbufs;
+	void *probe_va;
+	dma_addr_t probe_da;
+	size_t probe_size;
 	struct list_head internalbufs;
 	struct list_head registeredbufs;
 	struct list_head delayed_process;

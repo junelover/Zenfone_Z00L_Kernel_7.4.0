@@ -4,6 +4,7 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -1109,6 +1110,56 @@ err:
 	return ret;
 }
 
+/*
+ * The firmware's VC-1 decoder does not look at the stream, not even at the
+ * sequence header, before it has a picture buffer. Clients can only queue those
+ * once the header was read, so lend it one of our own. It comes back in the
+ * flush that vdec_event_change() asks for.
+ */
+#define VDEC_PROBE_TAG		0xffff
+
+static int vdec_queue_probe_buf(struct venus_inst *inst)
+{
+	struct hfi_buffer_requirements bufreq;
+	struct hfi_frame_data fdata = {};
+	int ret;
+
+	if (inst->hfi_codec != HFI_VIDEO_CODEC_VC1)
+		return 0;
+
+	if (!inst->probe_va) {
+		ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+		if (ret)
+			return ret;
+
+		inst->probe_size = PAGE_ALIGN(max(bufreq.size, inst->output_buf_size));
+		inst->probe_va = dma_alloc_attrs(inst->core->dev, inst->probe_size,
+						 &inst->probe_da, GFP_KERNEL,
+						 DMA_ATTR_WRITE_COMBINE |
+						 DMA_ATTR_NO_KERNEL_MAPPING);
+		if (!inst->probe_va)
+			return -ENOMEM;
+	}
+
+	fdata.buffer_type = inst->opb_buftype;
+	fdata.device_addr = inst->probe_da;
+	fdata.alloc_len = inst->probe_size;
+	fdata.clnt_data = VDEC_PROBE_TAG;
+
+	return hfi_session_process_buf(inst, &fdata);
+}
+
+static void vdec_free_probe_buf(struct venus_inst *inst)
+{
+	if (!inst->probe_va)
+		return;
+
+	dma_free_attrs(inst->core->dev, inst->probe_size, inst->probe_va,
+		       inst->probe_da, DMA_ATTR_WRITE_COMBINE |
+		       DMA_ATTR_NO_KERNEL_MAPPING);
+	inst->probe_va = NULL;
+}
+
 static int vdec_start_output(struct venus_inst *inst)
 {
 	int ret;
@@ -1168,6 +1219,10 @@ static int vdec_start_output(struct venus_inst *inst)
 		return ret;
 
 	ret = venus_helper_vb2_start_streaming(inst);
+	if (ret)
+		return ret;
+
+	ret = vdec_queue_probe_buf(inst);
 	if (ret)
 		return ret;
 
@@ -1349,6 +1404,7 @@ static void vdec_session_release(struct venus_inst *inst)
 		hfi_session_abort(inst);
 
 	venus_helper_free_dpb_bufs(inst);
+	vdec_free_probe_buf(inst);
 	venus_pm_load_scale(inst);
 	INIT_LIST_HEAD(&inst->registeredbufs);
 	mutex_unlock(&inst->lock);
@@ -1499,6 +1555,20 @@ static void vdec_event_change(struct venus_inst *inst,
 
 	mutex_lock(&inst->lock);
 
+	/*
+	 * VC-1 reads the sequence header again after the session continues and
+	 * then reports that the buffers fit. Nothing changed: the flush below
+	 * would take the picture buffers away from under the first frame.
+	 */
+	if (inst->hfi_codec == HFI_VIDEO_CODEC_VC1 && sufficient &&
+	    (inst->codec_state == VENUS_DEC_STATE_DECODING ||
+	     inst->codec_state == VENUS_DEC_STATE_DRAIN) &&
+	    ev_data->width == inst->out_width &&
+	    ev_data->height == inst->out_height) {
+		mutex_unlock(&inst->lock);
+		return;
+	}
+
 	format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	format.fmt.pix_mp.pixelformat = inst->fmt_cap->pixfmt;
 	format.fmt.pix_mp.width = ev_data->width;
@@ -1549,6 +1619,8 @@ static void vdec_event_change(struct venus_inst *inst,
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_INIT:
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
+		if (inst->probe_va && hfi_session_flush(inst, HFI_FLUSH_OUTPUT, false))
+			dev_dbg(dev, VDBGH "probe buffer flush error\n");
 		break;
 	case VENUS_DEC_STATE_DECODING:
 	case VENUS_DEC_STATE_DRAIN:

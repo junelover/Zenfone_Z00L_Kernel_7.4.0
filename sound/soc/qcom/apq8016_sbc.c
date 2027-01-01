@@ -207,6 +207,7 @@ static bool msm8916_qdsp6_is_bt(struct snd_soc_pcm_runtime *rtd)
 	switch (snd_soc_rtd_to_cpu(rtd, 0)->id) {
 	case INT_BT_SCO_RX:
 	case INT_BT_SCO_TX:
+	case INT_FM_TX:
 		return true;
 	default:
 		return false;
@@ -282,6 +283,14 @@ static int msm8916_qdsp6_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == INT_FM_TX) {
+		rate->min = rate->max = 48000;
+		channels->min = channels->max = 2;
+		snd_mask_none(fmt);
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+		return 0;
+	}
 
 	if (msm8916_qdsp6_is_bt(rtd)) {
 		rate->min = rate->max = READ_ONCE(bt_sco_wb) ? 16000 : 8000;

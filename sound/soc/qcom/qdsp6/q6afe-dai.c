@@ -448,7 +448,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 		q6afe_usb_port_prepare(dai_data->port[dai->id],
 				       &dai_data->port_config[dai->id].usb_audio);
 		break;
-	case INT_BT_SCO_RX ... INT_BT_SCO_TX:
+	case INT_BT_SCO_RX ... INT_FM_TX:
 		q6afe_int_bt_port_prepare(dai_data->port[dai->id],
 					  &dai_data->port_config[dai->id].int_bt);
 		break;
@@ -688,6 +688,7 @@ static const struct snd_soc_dapm_route q6afe_dapm_routes[] = {
 
 	{"Internal BT SCO Playback", NULL, "INT_BT_SCO_RX"},
 	{"INT_BT_SCO_TX", NULL, "Internal BT SCO Capture"},
+	{"INT_FM_TX", NULL, "Internal FM Capture"},
 
 	{"LPI RX0 MI2S Playback", NULL, "LPI_MI2S_RX_0"},
 	{"LPI_MI2S_TX_0", NULL, "LPI TX0 MI2S Capture"},
@@ -1060,6 +1061,7 @@ static const struct snd_soc_dapm_widget q6afe_dai_widgets[] = {
 
 	SND_SOC_DAPM_AIF_IN("INT_BT_SCO_RX", NULL, 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("INT_BT_SCO_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_OUT("INT_FM_TX", NULL, 0, SND_SOC_NOPM, 0, 0),
 
 	SND_SOC_DAPM_AIF_IN("LPI_MI2S_RX_0", NULL,
 		0, SND_SOC_NOPM, 0, 0),

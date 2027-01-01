@@ -26,13 +26,16 @@ Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
 | Internal storage and microSD card | Working |
 | Wi-Fi 2.4 GHz (WCN3620) | Working |
 | Bluetooth: music, headset microphone | Working |
+| FM radio (WCNSS) | Working, with wired headphones as the aerial; needs a radio service in the ROM |
+| GPS | Working over QMI, needs a GNSS service in the ROM. Weak reception on the test phone, with an ASUS-based 3.10 kernel too |
 | Mobile data (LTE) | Working over QMI, with a SIM in either slot; needs a data service in the ROM. LTE on one slot at a time |
 | Loudspeaker, earpiece, microphone | Working |
 | Headphone jack, headset microphone and buttons | Working |
 | Rear camera (Toshiba T4K37) with autofocus (DW9714) | Working |
 | Flash (SKY81296) and laser distance sensor (VL6180X) | Working |
-| Front camera (OmniVision OV5670) | Working, picture quality still being tuned |
-| Hardware video encoder and decoder (Venus, H.264) | Working |
+| Front camera (OmniVision OV5670) | Working |
+| Hardware video encoder (Venus, H.264) | Working |
+| Hardware video decoder (Venus: H.264, VP8, MPEG-4, Xvid, H.263, MPEG-2, VC-1, WMV3) | Working |
 | Motion sensor and gyroscope (MPU6515), compass (AK09911) | Working |
 | Light and proximity sensor (CM36686 / VCNL4040) | Working |
 | Vibration, notification LED, volume and power keys | Working |
@@ -47,10 +50,8 @@ Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
 | --- | --- |
 | Phone calls | No sound path for calls between modem and codec |
 | SMS | Untested, MPOS has no service for it |
-| GPS | Not set up, no driver or service in use |
-| FM radio | No driver |
 | Second microphone (noise cancelling) | Gave no signal on the test phone, cause unknown |
-| Video codecs other than H.264 in hardware | Not used, played in software |
+| HEVC and VP9 in hardware | Not used, played in software |
 | ZE550KL / Z00LD with the Snapdragon 615 (MSM8939) | Not supported yet, this kernel does not start on it |
 
 ## What was changed
@@ -62,10 +63,13 @@ Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
 - **Cameras:** a new driver for the Toshiba T4K37 sensor and the SKY81296 flash
   LEDs, changes to CAMSS and the VL6180 laser sensor, and an end to the camera
   interrupt storm (about 200,000 a second).
-- **Video:** fixes for the Venus firmware loading, buffers, encoder and decoder.
+- **Video:** fixes for the Venus firmware loading, buffers, encoder and decoder,
+  and VC-1 and WMV3 decoding: a picture buffer for the firmware to start with, and
+  the RCV header marked as codec settings.
 - **Sound, Wi-Fi and Bluetooth:** fixes for the codec, QDSP6 and WCNSS drivers, and
   the SCO audio link for Bluetooth headsets. Headphones and headsets are told
   apart reliably, without phantom button presses.
+- **FM radio:** the sound path from the WCNSS to the QDSP6, and its control channel.
 - **Sensors:** the motion sensor's axes match the way it is mounted.
 - **Power:** battery readings, charging limits by battery temperature, ASUS's
   end-of-charge current, a temperature sensor interrupt storm, and USB while the

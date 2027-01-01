@@ -747,6 +747,12 @@
 		compatible = "linux,bt-sco";
 		#sound-dai-cells = <1>;
 	};
+
+	/* FM radio: the receiver in the WCNSS sends 48 kHz stereo to the QDSP6 */
+	fm_radio: fm-radio {
+		compatible = "linux,spdif-dir";
+		#sound-dai-cells = <0>;
+	};
 };
 
 &sound {
@@ -786,10 +792,36 @@
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
 		};
 	};
+
+	backend4-dai-link {
+		link-name = "Internal FM TX";
+
+		cpu {
+			sound-dai = <&q6afedai INT_FM_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&fm_radio>;
+		};
+	};
+
+	frontend6-dai-link {
+		link-name = "MultiMedia6";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA6>;
+		};
+	};
 };
 
 &q6asmdai {
 	dai@4 {
 		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+
+	dai@5 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
 	};
 };
