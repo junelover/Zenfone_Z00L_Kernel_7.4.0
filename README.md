@@ -76,7 +76,7 @@ and less tested than the other one.
 | Part | State |
 | --- | --- |
 | Processor: all eight cores, up to 1.5 GHz (fast four) and 1.1 GHz (economical four) | Working. The voltages in the device tree are for chips of speed bin 2, like the one tested |
-| Processor idle states (single cores switched off) | Working |
+| Processor idle states (single cores switched off), suspend and wake-up | Working |
 | Display (720p, OTM1284A panel), brightness, touchscreen | Working |
 | Graphics (Adreno 405, freedreno) | Working |
 | Internal storage | Working |
@@ -92,7 +92,7 @@ and less tested than the other one.
 
 | Part | State |
 | --- | --- |
-| Wi-Fi 2.4 GHz (WCN3620) | Full speed close to one access point, no address from another one at medium range. Cause still open |
+| Wi-Fi 2.4 GHz (WCN3620) | Full speed right beside an access point, poor a few metres away on the test phone. ASUS's own kernel and driver did as badly there, so that phone's radio or antenna is the likely cause |
 | SIM slot 1 | The SIM gave no answer there on the test phone, cause unknown |
 | microSD card | Switched off in the device tree (`&sdhc_2`), not tested |
 | Memory bus | Always at its highest speed, which costs battery |
@@ -101,7 +101,6 @@ and less tested than the other one.
 
 | Part | State |
 | --- | --- |
-| Suspend | First try ended in a restart, not examined yet |
 | Rear and front camera, flash, laser distance sensor | The drivers find the parts, no picture taken yet |
 | Light and proximity sensor, motion sensor, compass | The drivers find the parts |
 | Earpiece, second microphone, headphone jack | Not checked by ear |
