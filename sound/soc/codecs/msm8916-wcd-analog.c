@@ -389,16 +389,39 @@ static void pm8916_wcd_analog_micbias_enable(struct snd_soc_component *component
 
 }
 
-static int pm8916_wcd_analog_enable_micbias(struct snd_soc_component *component,
-					    int event, unsigned int cap_mode)
+/*
+ * Both microphone supplies share the bit that says whether a capacitor is fitted.
+ * With one fitted and the bit saying otherwise the supply oscillates near 19 kHz,
+ * so the supply that has a capacitor wins while both are on.
+ */
+static void pm8916_wcd_analog_micbias_cap(struct snd_soc_component *component,
+					  bool micbias1, bool micbias2)
 {
-	switch (event) {
-	case SND_SOC_DAPM_POST_PMU:
+	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
+	unsigned int cap_mode = MICB_1_EN_NO_EXT_BYP_CAP;
+
+	if (micbias1)
+		cap_mode &= wcd->micbias1_cap_mode;
+	if (micbias2)
+		cap_mode &= wcd->micbias2_cap_mode;
+
+	snd_soc_component_update_bits(component, CDC_A_MICB_1_EN,
+				      MICB_1_EN_BYP_CAP_MASK, cap_mode);
+}
+
+static int pm8916_wcd_analog_enable_micbias(struct snd_soc_component *component,
+					    int event)
+{
+	bool micbias1, micbias2;
+
+	micbias1 = snd_soc_component_read(component, CDC_A_MICB_1_EN) &
+		   MICB_1_EN_MICB_ENABLE;
+	micbias2 = snd_soc_component_read(component, CDC_A_MICB_2_EN) &
+		   CDC_A_MICB_2_EN_ENABLE;
+	pm8916_wcd_analog_micbias_cap(component, micbias1, micbias2);
+
+	if (event == SND_SOC_DAPM_POST_PMU)
 		pm8916_wcd_analog_micbias_enable(component);
-		snd_soc_component_update_bits(component, CDC_A_MICB_1_EN,
-				    MICB_1_EN_BYP_CAP_MASK, cap_mode);
-		break;
-	}
 
 	return 0;
 }
@@ -425,10 +448,8 @@ static int pm8916_wcd_analog_enable_micbias1(struct snd_soc_dapm_widget *w,
 					     int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
-	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
 
-	return pm8916_wcd_analog_enable_micbias(component, event,
-						wcd->micbias1_cap_mode);
+	return pm8916_wcd_analog_enable_micbias(component, event);
 }
 
 static int pm8916_wcd_analog_enable_micbias2(struct snd_soc_dapm_widget *w,
@@ -436,10 +457,8 @@ static int pm8916_wcd_analog_enable_micbias2(struct snd_soc_dapm_widget *w,
 					     int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
-	struct pm8916_wcd_analog_priv *wcd = snd_soc_component_get_drvdata(component);
 
-	return pm8916_wcd_analog_enable_micbias(component, event,
-						wcd->micbias2_cap_mode);
+	return pm8916_wcd_analog_enable_micbias(component, event);
 
 }
 
@@ -1046,10 +1065,10 @@ static const struct snd_soc_dapm_widget pm8916_wcd_analog_dapm_widgets[] = {
 	/* TX */
 	SND_SOC_DAPM_SUPPLY("MIC_BIAS1", CDC_A_MICB_1_EN, 7, 0,
 			    pm8916_wcd_analog_enable_micbias1,
-			    SND_SOC_DAPM_POST_PMU),
+			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY("MIC_BIAS2", CDC_A_MICB_2_EN, 7, 0,
 			    pm8916_wcd_analog_enable_micbias2,
-			    SND_SOC_DAPM_POST_PMU),
+			    SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_SUPPLY("MIC BIAS External1", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_SUPPLY("MIC BIAS External2", SND_SOC_NOPM, 0, 0, NULL, 0),

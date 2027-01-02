@@ -1113,6 +1113,8 @@ static struct clk_rcg2 jpeg0_clk_src = {
 };
 
 static const struct freq_tbl ftbl_gcc_camss_mclk0_1_clk[] = {
+	/* MPOS: as on MSM8916; the OV5670 driver only accepts 19.2 MHz */
+	F(19200000, P_XO, 1, 0, 0),
 	F(24000000, P_GPLL6, 1, 1, 45),
 	F(66670000, P_GPLL0, 12, 0, 0),
 	{ }
@@ -3757,6 +3759,8 @@ static struct gdsc venus_core0_gdsc = {
 		.name = "venus_core0",
 	},
 	.flags = HW_CTRL_TRIGGER,
+	/* inside the venus domain: cannot be switched on while that is off */
+	.parent = &venus_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -3766,6 +3770,8 @@ static struct gdsc venus_core1_gdsc = {
 		.name = "venus_core1",
 	},
 	.flags = HW_CTRL_TRIGGER,
+	/* inside the venus domain: cannot be switched on while that is off */
+	.parent = &venus_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 

@@ -10,6 +10,8 @@
 #include <linux/module.h>
 #include <linux/regulator/consumer.h>
 
+#include <video/mipi_display.h>
+
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
@@ -21,6 +23,7 @@ struct otm1284a {
 	struct regulator *supply;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *backlight_gpio;
+	int last_brightness;	/* last DCS value sent, -1 = unknown (panel re-initialised) */
 };
 
 static inline struct otm1284a *to_otm1284a(struct drm_panel *panel)
@@ -106,6 +109,7 @@ static int otm1284a_unprepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
+	ctx->last_brightness = -1;
 	ret = otm1284a_off(ctx);
 	if (ret < 0)
 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
@@ -152,14 +156,30 @@ static int otm1284a_bl_update_status(struct backlight_device *bl)
 
 	gpiod_set_value_cansleep(ctx->backlight_gpio, !!brightness);
 
-	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	/*
+	 * MPOS: send brightness exactly as the stock ASUS kernel does: a DCS short write
+	 * (0x15) with ONE parameter byte, in high-speed mode (bl_ctrl_dcs, DTYPE_DCS_WRITE1).
+	 * mipi_dsi_dcs_set_display_brightness() sends a long packet with two bytes
+	 * (level, 0x00); while the slider streamed those during video, the OTM1284A lost
+	 * sync and showed vertical colour stripes. Unchanged values are skipped, and a
+	 * non-zero level never goes below the panel's minimum (stock bl-min-level 12).
+	 */
+	if (brightness && brightness < 12)
+		brightness = 12;
+	if (brightness == ctx->last_brightness)
+		return 0;
 
-	ret = mipi_dsi_dcs_set_display_brightness(dsi, brightness);
+	{
+		u8 level = brightness;
+
+		dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, &level, 1);
+		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	}
 	if (ret < 0)
 		return ret;
 
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
+	ctx->last_brightness = brightness;
 	return 0;
 }
 
@@ -198,6 +218,8 @@ static int otm1284a_probe(struct mipi_dsi_device *dsi)
 				   DRM_MODE_CONNECTOR_DSI);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
+
+	ctx->last_brightness = -1;
 
 	ctx->supply = devm_regulator_get(dev, "power");
 	if (IS_ERR(ctx->supply))

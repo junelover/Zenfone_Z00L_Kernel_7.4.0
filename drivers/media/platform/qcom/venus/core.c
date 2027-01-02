@@ -514,7 +514,7 @@ static int venus_probe(struct platform_device *pdev)
 
 	ret = venus_firmware_init(core);
 	if (ret)
-		goto err_runtime_disable;
+		goto err_power_off;
 
 	ret = venus_boot(core);
 	if (ret)
@@ -574,6 +574,14 @@ err_venus_shutdown:
 	venus_shutdown(core);
 err_firmware_deinit:
 	venus_firmware_deinit(core);
+err_power_off:
+	/*
+	 * Nobody else does it: the clocks would stay on, and the power switches
+	 * of the cores under hardware control, where the next probe (the firmware
+	 * may come later) cannot switch them on.
+	 */
+	if (core->pm_ops->core_power)
+		core->pm_ops->core_power(core, POWER_OFF);
 err_runtime_disable:
 	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);

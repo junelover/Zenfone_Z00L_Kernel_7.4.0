@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "msm8939-pm8916.dtsi"
+#include "msm8916-modem-qdsp6.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	model = "Asus Zenfone 2 Laser (MSM8939)";
+	compatible = "asus,z00l-msm8939", "asus,z00t", "qcom,msm8939";
+	chassis-type = "handset";
+
+	/*
+	 * MPOS: ZE550KL 3000 mAh pack. OCV table is the 25 C column of ASUS's
+	 * pc-temp-ocv-lut (ASUS-ZE550KL-3000mah-NVT+ATL.dtsi, stock kernel).
+	 * Charge voltage and end-of-charge current are ASUS's own values.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4400000>;
+		charge-full-design-microamp-hours = <3000000>;
+		/* Stock charges with up to 2 A; gentler, as the supplies hardly give more. */
+		constant-charge-current-max-microamp = <1300000>;
+		constant-charge-voltage-max-microvolt = <4380000>;
+		charge-term-current-microamp = <80000>;
+		/* Measured on the phone: 0.21 V for 0.53 A, contacts and wiring included. */
+		factory-internal-resistance-micro-ohms = <390000>;
+
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <4372000 100>, <4306000 95>, <4247000 90>,
+			<4190000 85>, <4134000 80>, <4081000 75>, <4030000 70>,
+			<3984000 65>, <3930000 60>, <3884000 55>, <3850000 50>,
+			<3826000 45>, <3804000 40>, <3786000 35>, <3770000 30>,
+			<3753000 25>, <3734000 20>, <3712000 16>, <3693000 13>,
+			<3686000 11>, <3684000 10>, <3682000 9>, <3680000 8>,
+			<3676000 7>, <3668000 6>, <3643000 5>, <3600000 4>,
+			<3542000 3>, <3462000 2>, <3340000 1>, <3000000 0>;
+	};
+
+	/*
+	 * MPOS: front camera supplies, from the stock "qcom,camera@1" node: the 2.8 V analog
+	 * and 1.2 V digital rails are external LDOs switched by GPIO 34 (INT_CAM_2V8_EN) and
+	 * GPIO 116 (CAM_1V2_EN); I/O is PM8916 L16 (1.8 V).
+	 */
+	cam_avdd_2v8: regulator-cam-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_avdd_2v8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&pm8916_l17>;
+		startup-delay-us = <1000>;
+	};
+
+	cam_dvdd_1v2: regulator-cam-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_dvdd_1v2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
+
+	aliases {
+		mmc0 = &sdhc_1; /* eMMC */
+		mmc1 = &sdhc_2; /* SD card */
+		serial0 = &blsp_uart2;
+	};
+
+	chosen {
+		stdout-path = "serial0";
+	};
+
+	/* Becomes ro.boot.soc: one system image serves both versions of the phone. */
+	firmware {
+		android {
+			compatible = "android,firmware";
+			soc = "MSM8939";
+		};
+	};
+
+	/*
+	 * MPOS: the notification LED has a red die on the PMIC's MPP 2 and a green one on MPP 4,
+	 * 5 mA each (stock "qcom,leds@a100" and "@a300"). Red is on the PMIC's PWM (below), which
+	 * blinks it every few seconds without the CPU, so also in suspend.
+	 */
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-0 = <&led_green_default>;
+		pinctrl-names = "default";
+
+		led-green {
+			label = "green";
+			color = <LED_COLOR_ID_GREEN>;
+			gpios = <&pm8916_mpps 4 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+			retain-state-suspended;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_keys_default>;
+
+		label = "GPIO Buttons";
+
+		button-volume-up {
+			label = "Volume Up";
+			gpios = <&tlmm 107 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+		};
+
+		button-volume-down {
+			label = "Volume Down";
+			gpios = <&tlmm 117 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <15>;
+		};
+	};
+
+	reg_sd_vmmc: regulator-sdcard-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "sdcard-vmmc";
+		regulator-min-microvolt = <2950000>;
+		regulator-max-microvolt = <2950000>;
+
+		gpio = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		startup-delay-us = <200>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&sd_vmmc_en_default>;
+	};
+
+	usb_id: usb-id {
+		compatible = "linux,extcon-usb-gpio";
+		id-gpios = <&tlmm 110 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_id_default>;
+	};
+};
+
+&blsp_i2c2 {
+	status = "okay";
+
+	magnetometer@c {
+		compatible = "asahi-kasei,ak09911";
+		reg = <0x0c>;
+
+		vdd-supply = <&pm8916_l8>;
+		vid-supply = <&pm8916_l6>;
+
+		reset-gpios = <&tlmm 112 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&mag_reset_default>;
+
+		/* MPOS: stock DT akm,layout = <3>: rotated 180 degrees about Z. */
+		mount-matrix = "-1",  "0", "0",
+			        "0", "-1", "0",
+			        "0",  "0", "1";
+	};
+
+	/*
+	 * MPOS: proximity + ambient light. Stock DT says capella,cm36283 @0x60 (IRQ gpio113,
+	 * vdd L8, vio L6); the chip reports ID 0x86, the CM36686/VCNL4040 register map.
+	 */
+	light-sensor@60 {
+		compatible = "vishay,vcnl4040";
+		reg = <0x60>;
+
+		interrupts-extended = <&tlmm 113 IRQ_TYPE_EDGE_FALLING>;
+
+		vdd-supply = <&pm8916_l8>;
+		vio-supply = <&pm8916_l6>;
+	};
+
+	imu@68 {
+		compatible = "invensense,mpu6515";
+		reg = <0x68>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <36 IRQ_TYPE_EDGE_RISING>;
+
+		vdd-supply = <&pm8916_l17>;
+		vddio-supply = <&pm8916_l6>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&imu_default>;
+
+		mount-matrix = "1",  "0", "0",
+			       "0", "-1", "0",
+			       "0",  "0", "1";
+	};
+};
+
+/*
+ * MPOS: SMB358 charger at 0x6a on BLSP1 QUP4 (stock: qcom,smb358-charger).
+ * GPIO 20 is the charger's INOK (input power good) line, used here to notice
+ * plug/unplug.
+ */
+&blsp_i2c4 {
+	status = "okay";
+
+	ncp6335d: regulator@1c {
+		compatible = "onnn,ncp6335d";
+		reg = <0x1c>;
+		regulator-name = "vdd_apc";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1350000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vsel-gpios = <&tlmm 111 GPIO_ACTIVE_HIGH>;
+		power-domains = <&rpmpd MSM8939_VDDMX_AO>;
+		qcom,tcsr = <&tcsr>;
+		qcom,cci = <&apcs2>;
+	};
+
+	smb358: charger@6a {
+		compatible = "summit,smb358";
+		reg = <0x6a>;
+		interrupts-extended = <&tlmm 20 IRQ_TYPE_EDGE_BOTH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&charger_inok_default>;
+		monitored-battery = <&battery>;
+		summit,enable-usb-charging;
+		/* For supplies that no computer is behind; computers get 500 mA. */
+		summit,charger-current-limit-microamp = <1000000>;
+		summit,battery-supply-name = "pm8916-bms-vm";
+		otg-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
+
+		/* 5 V for what is plugged in with an OTG adapter, 500 mA. */
+		usb_vbus: usb-vbus {
+			regulator-name = "usb_vbus";
+			regulator-min-microvolt = <5000000>;
+			regulator-max-microvolt = <5000000>;
+		};
+	};
+};
+
+&pm8916_bms {
+	monitored-battery = <&battery>;
+	power-supplies = <&smb358>;
+	/* MPOS: battery NTC for the temperature reading (stock: VADC chan 0x30 "batt_therm"). */
+	io-channels = <&pm8916_vadc VADC_LR_MUX1_BAT_THERM>, <&pm8916_vadc VADC_REF_625MV>,
+		      <&pm8916_vadc VADC_REF_1250MV>;
+	io-channel-names = "batt_therm", "ref_625mv", "ref_1250mv";
+	status = "okay";
+};
+
+&pm8916_vadc {
+	/* Battery NTC, 100 kOhm pull-up to the 1.8 V reference: ratiometric, 2 ms settle. */
+	channel@30 {
+		reg = <VADC_LR_MUX1_BAT_THERM>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <2000>;
+		label = "batt_therm";
+	};
+};
+
+&blsp_i2c5 {
+	status = "okay";
+
+	touchscreen@38 {
+		compatible = "edt,edt-ft5306";
+		reg = <0x38>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <13 IRQ_TYPE_EDGE_FALLING>;
+
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+
+		vcc-supply = <&pm8916_l11>;
+		iovcc-supply = <&pm8916_l6>;
+
+		touchscreen-size-x = <720>;
+		touchscreen-size-y = <1280>;
+
+		/* MPOS: double-tap to wake follows the panel (wakeup_gesture). */
+		panel = <&panel>;
+
+		/*
+		 * MPOS: Back / Home / Recents capacitive keys below the panel
+		 * (stock ftxxxx_ts ZE550KL_HD virtual keys: y 1291-1391,
+		 * centres x = 140, 360, 580).
+		 */
+		linux,keycodes = <KEY_BACK KEY_HOMEPAGE KEY_APPSELECT>;
+		mpos,vkey-x = <140 360 580>;
+		mpos,vkey-y-min = <1280>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&touchscreen_default>;
+	};
+};
+
+&blsp_uart2 {
+	status = "okay";
+	pinctrl-0 = <&blsp_uart2_console_default>;
+	pinctrl-1 = <&blsp_uart2_console_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+/*
+ * MPOS: rear flash LED driver (SKY81296) on the camera control bus, as in the
+ * stock "qcom,led-flash@37": FLASH_EN on GPIO 31, FLASH_NOW on GPIO 86.
+ */
+&cci {
+	status = "okay";
+};
+
+/*
+ * MPOS: front camera, OmniVision OV5670 / Sunny Q5V41B module (stock: "qcom,camera@1", CSIPHY 1, 2 lanes,
+ * MCLK1 19.2 MHz, CAM_STANDBY = XSHUTDOWN on GPIO 33). Rear camera: see camera@36.
+ */
+&camss {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * Rear T4K37 on CSIPHY 0, 4 data lanes. Stock lane assign 0x4320: logical lanes
+		 * 0..3 on physical lanes 0, 2, 3, 4 (clock on 1).
+		 */
+		port@0 {
+			reg = <0>;
+			csiphy0_ep: endpoint {
+				data-lanes = <0 2 3 4>;
+				remote-endpoint = <&rear_cam_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			csiphy1_ep: endpoint {
+				data-lanes = <0 2>;
+				remote-endpoint = <&ov5670_ep>;
+			};
+		};
+	};
+};
+
+&cci_i2c0 {
+	/* Stock libmmcamera_ov5670_q5v41b: slave 0x20 (8-bit), chip ID 0x5670 at 0x300b. */
+	camera@10 {
+		compatible = "ovti,ov5670";
+		reg = <0x10>;
+
+		reset-gpios = <&tlmm 33 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&camera_front_default>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		avdd-supply = <&cam_avdd_2v8>;
+		dvdd-supply = <&cam_dvdd_1v2>;
+		dovdd-supply = <&pm8916_l16>;
+
+		rotation = <270>;
+		orientation = <0>;
+
+		port {
+			ov5670_ep: endpoint {
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+
+	/*
+	 * MPOS: rear camera, Toshiba T4K37 13 MP (model ID 0x1c21 at 0x36), MPOS t4k37 driver
+	 * with the stock library's tables. Stock "qcom,camera@0": CSIPHY 0, 4 lanes (the
+	 * library's lane mask 0x1f overrides the DT's 0x3), MCLK0 19.2 MHz, CAM_RESET1 = GPIO 35,
+	 * analog 2.8 V / core 1.2 V on the shared GPIO-switched LDOs, I/O on L16. Mounted at
+	 * 90 degrees.
+	 */
+	camera@36 {
+		compatible = "toshiba,t4k37";
+		reg = <0x36>;
+
+		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&camera_rear_default>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		vana-supply = <&cam_avdd_2v8>;
+		vdig-supply = <&cam_dvdd_1v2>;
+		vio-supply = <&pm8916_l16>;
+
+		lens-focus = <&rear_vcm>;
+		rotation = <90>;
+		orientation = <1>;	/* back */
+
+		port {
+			rear_cam_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <504000000 189000000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	/*
+	 * MPOS: rear camera focus motor, Dongwoon DW9714 (stock actuator library
+	 * libactuator_dw9714, 8-bit address 0x18), on L10; VCM_PD = GPIO 28, driven high by
+	 * the stock driver to power it up.
+	 */
+	rear_vcm: lens@c {
+		compatible = "dongwoon,dw9714";
+		reg = <0x0c>;
+		vcc-supply = <&pm8916_l10>;
+		powerdown-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * MPOS: laser rangefinder next to the rear camera, ST VL6180X time-of-flight sensor
+	 * (stock "qcom,ois@29", label "vl6180", model ID 0xb4), powered from L10 (2.8 V).
+	 */
+	proximity@29 {
+		compatible = "st,vl6180";
+		reg = <0x29>;
+	};
+
+	led-controller@37 {
+		compatible = "skyworks,sky81296";
+		reg = <0x37>;
+		enable-gpios = <&tlmm 31 GPIO_ACTIVE_HIGH>;
+		flash-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+		function = "flash";
+		color = <LED_COLOR_ID_WHITE>;
+	};
+};
+
+/* The graphics processor's 550 MHz need the core rail (CX) in its highest corner while it runs */
+/ {
+	gpu_cx: regulator-gpu-cx {
+		compatible = "regulator-fixed-domain";
+		regulator-name = "gpu_cx";
+		power-domains = <&rpmpd MSM8939_VDDCX>;
+		required-opps = <&rpmpd_opp_super_turbo>;
+	};
+
+	/* Display, video and camera clocks need at least the nominal corner; nobody else asks for it */
+	regulator-cx-floor {
+		compatible = "regulator-fixed-domain";
+		regulator-name = "cx_floor";
+		regulator-always-on;
+		power-domains = <&rpmpd MSM8939_VDDCX_AO>;
+		required-opps = <&rpmpd_opp_nom>;
+	};
+};
+
+&gpu {
+	vddcx-supply = <&gpu_cx>;
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&mdss_default>;
+	pinctrl-1 = <&mdss_sleep>;
+
+	panel: panel@0 {
+		/*
+		 * Named here: lk2nd takes this phone for the Z00T (same chip), whose panel list does not
+		 * have the 720p panel ("qcom,mdss_dsi_otm1284a_720p_video" from ASUS's bootloader).
+		 */
+		compatible = "asus,z00l-otm1284a";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 25 GPIO_ACTIVE_LOW>;
+		backlight-gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
+		power-supply = <&pm8916_l8>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_bl_en_default>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+	qcom,dsi-phy-regulator-ldo-mode;
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+};
+
+/*
+ * MPOS: firmware comes from the phone's own read-only "modem" partition,
+ * linked into the firmware search path as image/ (see device/asus/Z00L/firmware).
+ */
+&mpss {
+	firmware-name = "image/mba.mbn", "image/modem.mdt";
+};
+
+&mpss_mem {
+	reg = <0x0 0x86800000 0x0 0x5500000>;
+};
+
+&pm8916_mpps {
+	led_green_default: led-green-default-state {
+		pins = "mpp4";
+		function = "sink";
+		drive-strength = <0>; /* the register's value: 5 mA */
+		output-low;
+	};
+
+	led_red_default: led-red-default-state {
+		pins = "mpp2";
+		function = "sink";
+		drive-strength = <0>;
+		output-low;
+		qcom,dtest = <1>; /* follows the PWM */
+	};
+};
+
+&pm8916_pwm {
+	pinctrl-0 = <&led_red_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&pm8916_vib {
+	status = "okay";
+};
+
+&pm8916_codec {
+	qcom,micbias-lvl = <2800>;
+	qcom,mbhc-vthreshold-low = <75 150 237 450 500>;
+	qcom,mbhc-vthreshold-high = <75 150 237 450 500>;
+	qcom,micbias1-ext-cap;
+	qcom,hphl-jack-type-normally-open;
+};
+
+&pm8916_rpm_regulators {
+	/* Laser (VL6180X) and rear camera VCM supply; the vl6180 driver has no regulator code. */
+	pm8916_l10: l10 {
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-always-on;
+	};
+
+	pm8916_l16: l16 {
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
+
+	pm8916_l17: l17 {
+		regulator-min-microvolt = <2850000>;
+		regulator-max-microvolt = <2850000>;
+	};
+};
+
+&sdhc_1 {
+	status = "okay";
+};
+
+&sdhc_2 {
+	/* Off during bring-up: the card in the test phone holds a backup. */
+	status = "disabled";
+	vmmc-supply = <&reg_sd_vmmc>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&sdc2_default &sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_sleep &sdc2_cd_default>;
+	cd-gpios = <&tlmm 38 GPIO_ACTIVE_LOW>;
+};
+
+&sound {
+	audio-routing =
+		"AMIC1", "MIC BIAS External1",
+		"AMIC2", "MIC BIAS Internal2",
+		"AMIC3", "MIC BIAS External1";
+};
+
+&usb {
+	status = "okay";
+	extcon = <&usb_id>, <&usb_id>;
+	vbus-supply = <&usb_vbus>;
+	power-supplies = <&smb358>;
+};
+
+&usb_hs_phy {
+	extcon = <&usb_id>;
+};
+
+&venus {
+	status = "okay";
+	firmware-name = "image/venus.mdt";
+};
+
+&venus_mem {
+	status = "okay";
+};
+
+&wcnss {
+	status = "okay";
+	firmware-name = "image/wcnss.mdt";
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3620";
+};
+
+&wcnss_mem {
+	status = "okay";
+};
+
+&tlmm {
+	gpio_keys_default: gpio-keys-default-state {
+		pins = "gpio107", "gpio117";
+		function = "gpio";
+
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	imu_default: imu-default-state {
+		pins = "gpio36";
+		function = "gpio";
+
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	lcd_bl_en_default: lcd-bl-en-default-state {
+		pins = "gpio21";
+		function = "gpio";
+
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	mag_reset_default: mag-reset-default-state {
+		pins = "gpio112";
+		function = "gpio";
+
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	mdss_default: mdss-default-state {
+		pins = "gpio25";
+		function = "gpio";
+
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	mdss_sleep: mdss-sleep-state {
+		pins = "gpio25";
+		function = "gpio";
+
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	sd_vmmc_en_default: sd-vmmc-en-default-state {
+		pins = "gpio87";
+		function = "gpio";
+
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	sdc2_cd_default: sdc2-cd-default-state {
+		pins = "gpio38";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	touchscreen_default: touchscreen-default-state {
+		touch-pins {
+			pins = "gpio13";
+			function = "gpio";
+
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		reset-pins {
+			pins = "gpio12";
+			function = "gpio";
+
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	/* INOK of the charger only pulls low. */
+	charger_inok_default: charger-inok-default-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	usb_id_default: usb-id-default-state {
+		pins = "gpio110";
+		function = "gpio";
+
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};
+
+
+/*
+ * Processor speeds. Both clusters hang on one external buck (NCP6335D at 0x1c on BLSP i2c4). ASUS's
+ * tables (qcom,speed2-bin-v0-c0/-c1 and the CPR corners) put everything up to 1113.6 MHz on the fast
+ * cluster (cpu 0-3) and 800 MHz on the economical one (cpu 4-7) in the nominal corner, the rest in
+ * the turbo corner: 1243.75 mV from this chip's fuses, plus the 25 mV that ASUS adds on this board.
+ */
+/ {
+	cpu_big_opp: opp-table-cpu-big {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-200000000 {
+			opp-hz = /bits/ 64 <200000000>;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-400000000 {
+			opp-hz = /bits/ 64 <400000000>;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-800000000 {
+			opp-hz = /bits/ 64 <800000000>;
+			opp-suspend;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-998400000 {
+			opp-hz = /bits/ 64 <998400000>;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-1113600000 {
+			opp-hz = /bits/ 64 <1113600000>;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-1344000000 {
+			opp-hz = /bits/ 64 <1344000000>;
+			opp-microvolt = <1268750 1268750 1350000>;
+		};
+		opp-1459200000 {
+			opp-hz = /bits/ 64 <1459200000>;
+			opp-microvolt = <1268750 1268750 1350000>;
+		};
+		opp-1497600000 {
+			opp-hz = /bits/ 64 <1497600000>;
+			opp-microvolt = <1268750 1268750 1350000>;
+		};
+	};
+
+	cpu_little_opp: opp-table-cpu-little {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-200000000 {
+			opp-hz = /bits/ 64 <200000000>;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-400000000 {
+			opp-hz = /bits/ 64 <400000000>;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-800000000 {
+			opp-hz = /bits/ 64 <800000000>;
+			opp-suspend;
+			opp-microvolt = <1150000 1150000 1350000>;
+		};
+		opp-998400000 {
+			opp-hz = /bits/ 64 <998400000>;
+			opp-microvolt = <1268750 1268750 1350000>;
+		};
+		opp-1113600000 {
+			opp-hz = /bits/ 64 <1113600000>;
+			opp-microvolt = <1268750 1268750 1350000>;
+		};
+	};
+};
+
+&a53pll_c0 {
+	clocks = <&xo_board>;
+	clock-names = "xo";
+};
+
+&a53pll_cci {
+	clocks = <&xo_board>;
+	clock-names = "xo";
+};
+
+&a53pll_c1 {
+	clocks = <&xo_board>;
+	clock-names = "xo";
+};
+
+&cpu0 {
+	operating-points-v2 = <&cpu_big_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu1 {
+	operating-points-v2 = <&cpu_big_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu2 {
+	operating-points-v2 = <&cpu_big_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu3 {
+	operating-points-v2 = <&cpu_big_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu4 {
+	operating-points-v2 = <&cpu_little_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu5 {
+	operating-points-v2 = <&cpu_little_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu6 {
+	operating-points-v2 = <&cpu_little_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+&cpu7 {
+	operating-points-v2 = <&cpu_little_opp>;
+	cpu-supply = <&ncp6335d>;
+	capacity-dmips-mhz = <1024>;
+};
+
+
+/* Bluetooth headset microphone: SCO sound goes from the WCNSS to the QDSP6 inside the SoC */
+/ {
+	bt_sco: bt-sco {
+		compatible = "linux,bt-sco";
+		#sound-dai-cells = <1>;
+	};
+};
+
+&sound {
+	backend2-dai-link {
+		link-name = "Internal BT SCO RX";
+
+		cpu {
+			sound-dai = <&q6afedai INT_BT_SCO_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&bt_sco 1>;
+		};
+	};
+
+	backend3-dai-link {
+		link-name = "Internal BT SCO TX";
+
+		cpu {
+			sound-dai = <&q6afedai INT_BT_SCO_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&bt_sco 1>;
+		};
+	};
+
+	/* A front end of its own, routed to the two links above (init.z00l.audio.sh) */
+	frontend5-dai-link {
+		link-name = "MultiMedia5";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+		};
+	};
+};
+
+&q6asmdai {
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+};
+
+/*
+ * Without PSCI the cores are switched off through their SAW2 power controllers and TrustZone
+ * (driver qcom_spm). Times as in ASUS's qcom,lpm-levels ("standalone_pc"); the
+ * residency is longer, so that the short waits within a drawn frame don't pay for the wake-up.
+ */
+&cpu_sleep_0 {
+	compatible = "qcom,idle-state-spc", "arm,idle-state";
+	entry-latency-us = <180>;
+	exit-latency-us = <365>;
+	min-residency-us = <6000>;
+};

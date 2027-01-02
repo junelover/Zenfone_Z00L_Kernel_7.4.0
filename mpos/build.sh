@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the MPOS kernel for the ASUS ZenFone 2 Laser (Z00L, ZE550KL).
-#   mpos/build.sh [make targets]      (default: Image.gz, the Z00L device tree and the modules)
-# Output: $KOUT (default ../kernel-out). Image.gz-dtb there is what lk2nd boots.
+#   mpos/build.sh [make targets]      (default: Image.gz, both Z00L device trees and the modules)
+# Output: $KOUT (default ../kernel-out). lk2nd boots Image.gz-dtb (Snapdragon 410) or
+# Image.gz-dtb-msm8939 (Snapdragon 615).
 #
 # Needs clang/LLVM, bindgen, and Rust with its sources:
 #   rustup toolchain install 1.92.0 --profile minimal --component rust-src
@@ -33,15 +34,19 @@ for opt in RUST ANDROID_BINDER_IPC_RUST DRM_MSM DRM_PANEL_ASUS_Z00L_OTM1284A \
            DRM_PANEL_ASUS_Z00L_CPT5P5_OTM1284A BLK_DEV_DM DM_VERITY IP_NF_FILTER CPUSETS_V1 \
            MEMCG_V1 EROFS_FS DMABUF_HEAPS_SYSTEM USERFAULTFD ZRAM TOUCHSCREEN_EDT_FT5X06 \
            USB_CONFIGFS_F_FS PSI TRACING EVENT_TRACING CGROUP_BPF FUSE_FS CHARGER_SMB347 \
-           BATTERY_PM8916_BMS_VM; do
+           BATTERY_PM8916_BMS_VM REGULATOR_NCP6335D ARM_QCOM_SPM_CPUIDLE; do
     grep -q "^CONFIG_$opt=y" "$KOUT/.config" || { echo "missing: CONFIG_$opt" >&2; missing=1; }
 done
 (( missing == 0 )) || exit 1
 [[ ${1:-} == config ]] && exit 0
 
-if (( $# )); then "${MK[@]}" "$@"; else "${MK[@]}" Image.gz qcom/msm8916-asus-z00l.dtb modules; fi
+if (( $# )); then "${MK[@]}" "$@"; else "${MK[@]}" Image.gz qcom/msm8916-asus-z00l.dtb qcom/msm8939-asus-z00l.dtb modules; fi
 B=$KOUT/arch/arm64/boot
-if [[ -f $B/Image.gz && -f $B/dts/qcom/msm8916-asus-z00l.dtb ]]; then
-    cat "$B/Image.gz" "$B/dts/qcom/msm8916-asus-z00l.dtb" > "$KOUT/Image.gz-dtb"
-    echo "built: $KOUT/Image.gz-dtb"
-fi
+for v in "msm8916 Image.gz-dtb" "msm8939 Image.gz-dtb-msm8939"; do
+    read -r soc out <<< "$v"
+    dtb=$B/dts/qcom/$soc-asus-z00l.dtb
+    if [[ -f $B/Image.gz && -f $dtb ]]; then
+        cat "$B/Image.gz" "$dtb" > "$KOUT/$out"
+        echo "built: $KOUT/$out"
+    fi
+done

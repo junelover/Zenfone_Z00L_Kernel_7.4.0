@@ -653,6 +653,34 @@ static int __init parse_socket(struct device_node *socket)
 	return ret;
 }
 
+/*
+ * Some boot loaders drop the cpu-map. If the CPU nodes still give capacities,
+ * take the clusters from the hardware ids, so that asymmetric systems do not
+ * end up with all CPUs looking the same.
+ */
+static void __init topology_without_cpu_map(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct device_node *np __free(device_node) =
+			of_get_cpu_node(cpu, NULL);
+
+		if (!np || !topology_parse_cpu_capacity(np, cpu))
+			return;
+	}
+
+	for_each_possible_cpu(cpu) {
+		u64 hwid = cpu_logical_map(cpu);
+
+		cpu_topology[cpu].package_id = 0;
+		cpu_topology[cpu].cluster_id = (hwid >> 8) & 0xff;
+		cpu_topology[cpu].core_id = hwid & 0xff;
+	}
+
+	topology_normalize_cpu_scale();
+}
+
 static int __init parse_dt_topology(void)
 {
 	int ret = 0;
@@ -672,8 +700,10 @@ static int __init parse_dt_topology(void)
 	struct device_node *map __free(device_node) =
 		of_get_child_by_name(cn, "cpu-map");
 
-	if (!map)
+	if (!map) {
+		topology_without_cpu_map();
 		return ret;
+	}
 
 	ret = parse_socket(map);
 	if (ret != 0)

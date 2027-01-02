@@ -1,8 +1,9 @@
 # MPOS kernel for the ASUS ZenFone 2 Laser (Z00L)
 
-Linux 7.4 for the ASUS ZenFone 2 Laser ZE550KL (codename Z00L, Qualcomm
-Snapdragon 410 / MSM8916). It is the kernel of MPOS, a custom ROM based on
-LineageOS 24, and has been tested on a real device.
+Linux 7.4 for both versions of the ASUS ZenFone 2 Laser ZE550KL (codename Z00L,
+label Z00LD): the one with the Qualcomm Snapdragon 410 (MSM8916) and the one with
+the Snapdragon 615 (MSM8939). It is the kernel of MPOS, a custom ROM based on
+LineageOS 24, and has been tested on one real phone of each version.
 
 It is based on [msm8916-mainline](https://github.com/msm8916-mainline/linux),
 branch `wip/msm8916/7.4-rc1`, moved to the final Linux 7.4 release, with the
@@ -11,9 +12,21 @@ hardware support and fixes the Z00L needs on top.
 > **Status: in development.** Work is still going on. It is meant for testing and
 > development, not for everyday use yet.
 
-## Hardware
+## Which version do you have?
 
-Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
+The label, the recovery and fastboot call both versions the same. The chip tells
+them apart:
+
+```sh
+adb shell cat /sys/devices/soc0/soc_id     # 206: MSM8916, 239: MSM8939
+```
+
+The MSM8939 also has eight processor cores instead of four. Each version needs its
+own device tree, see [Building](#building).
+
+## Hardware: Snapdragon 410 (MSM8916)
+
+Tested on a ZE550KL with 2 GB of memory.
 
 ### Supported
 
@@ -52,7 +65,49 @@ Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
 | SMS | Untested, MPOS has no service for it |
 | Second microphone (noise cancelling) | Gave no signal on the test phone, cause unknown |
 | HEVC and VP9 in hardware | Not used, played in software |
-| ZE550KL / Z00LD with the Snapdragon 615 (MSM8939) | Not supported yet, this kernel does not start on it |
+
+## Hardware: Snapdragon 615 (MSM8939)
+
+Tested on a ZE550KL with 3 GB of memory and the 720p panel. This version is newer
+and less tested than the other one.
+
+### Supported
+
+| Part | State |
+| --- | --- |
+| Processor: all eight cores, up to 1.5 GHz (fast four) and 1.1 GHz (economical four) | Working. The voltages in the device tree are for chips of speed bin 2, like the one tested |
+| Processor idle states (single cores switched off) | Working |
+| Display (720p, OTM1284A panel), brightness, touchscreen | Working |
+| Graphics (Adreno 405, freedreno) | Working |
+| Internal storage | Working |
+| Bluetooth: music | Working |
+| Mobile data (LTE) | Working over QMI with a SIM in slot 2, needs a data service in the ROM |
+| Loudspeaker, main microphone | Working |
+| Hardware video encoder (Venus, H.264) | Working |
+| Hardware video decoder (Venus: H.264, HEVC, VP8, MPEG-4, Xvid, H.263, MPEG-2) | Working |
+| Battery level, charging (SMB358), temperature control | Working |
+| USB to a computer (adb) | Working |
+
+### With limits
+
+| Part | State |
+| --- | --- |
+| Wi-Fi 2.4 GHz (WCN3620) | Full speed close to one access point, no address from another one at medium range. Cause still open |
+| SIM slot 1 | The SIM gave no answer there on the test phone, cause unknown |
+| microSD card | Switched off in the device tree (`&sdhc_2`), not tested |
+| Memory bus | Always at its highest speed, which costs battery |
+
+### Not tested yet
+
+| Part | State |
+| --- | --- |
+| Suspend | First try ended in a restart, not examined yet |
+| Rear and front camera, flash, laser distance sensor | The drivers find the parts, no picture taken yet |
+| Light and proximity sensor, motion sensor, compass | The drivers find the parts |
+| Earpiece, second microphone, headphone jack | Not checked by ear |
+| GPS, FM radio, VC-1 and WMV3 in hardware, USB OTG | Not tried |
+
+Phone calls have no sound path, as on the other version.
 
 ## What was changed
 
@@ -74,6 +129,16 @@ Tested on a ZE550KL with the Snapdragon 410 (MSM8916), 2 GB of memory.
 - **Power:** battery readings, charging limits by battery temperature, ASUS's
   end-of-charge current, a temperature sensor interrupt storm, and USB while the
   phone sleeps.
+- **Snapdragon 615:** a device tree for the 720p phone, a driver for the NCP6335D
+  voltage chip of the processors (with the memory rail, cache timing and cluster
+  interconnect that have to follow it), more processor speeds, switched-off idle
+  cores, the camera clock, and the two clusters when the boot loader drops the
+  `cpu-map`.
+- **Microphones (both versions):** both supplies share one setting for their
+  capacitor, and the second overwrote the first. The supply then oscillated near
+  19 kHz and covered the sound on the Snapdragon 615 phone.
+- **Video start (both versions):** a first start without firmware left Venus clocks
+  on and its cores in a state the next start could not leave.
 - **Safety:** the phone restarts by itself 10 seconds after a kernel crash or a
   lock-up.
 
@@ -89,11 +154,18 @@ rustup toolchain install 1.92.0 --profile minimal --component rust-src
 mpos/build.sh
 ```
 
-The result is `../kernel-out/Image.gz-dtb`: the kernel with the Z00L device tree
-appended. Set `KOUT` for another output folder and `JOBS` for the number of
+The results are in `../kernel-out`, each the kernel with one device tree appended:
+
+| File | For |
+| --- | --- |
+| `Image.gz-dtb` | Snapdragon 410 (MSM8916) |
+| `Image.gz-dtb-msm8939` | Snapdragon 615 (MSM8939) |
+
+Don't start one version with the other's file: voltages and clocks differ. Set `KOUT` for another output folder and `JOBS` for the number of
 parallel jobs.
 
-The graphics firmware in [mpos/firmware](mpos/firmware/README.md) is built in. The
+The Adreno 306 firmware in [mpos/firmware](mpos/firmware/README.md) is built in, the
+Adreno 405's belongs in your ROM's firmware folder. The
 Wi-Fi, Bluetooth, modem and video firmware belongs to ASUS and Qualcomm and is not
 included: every Z00L already has it, and that page says where. The script
 `mpos/firmware/get-wifi-nv.sh` takes the Wi-Fi calibration from your phone.
@@ -107,7 +179,10 @@ an Android boot image made with your ROM's ramdisk:
 fastboot boot boot.img
 ```
 
-This starts it once, without installing anything. Unlocking and flashing a phone
+The Snapdragon 615 version relies on lk2nd to start its other cores. lk2nd takes the
+720p phone for the ZE551KL ("1080p"); the device tree names the right panel itself.
+
+`fastboot boot` starts it once, without installing anything. Unlocking and flashing a phone
 can erase or damage it: back up first. You do this at your own risk.
 
 ## Licence

@@ -419,6 +419,15 @@ config REGULATOR_DB8500_PRCMU
 	  This driver supports the voltage domain regulators controlled by the
 	  DB8500 PRCMU
 
+config REGULATOR_NCP6335D
+	tristate "ON Semiconductor NCP6335D regulator"
+	depends on I2C && OF && PM_GENERIC_DOMAINS
+	select REGMAP_I2C
+	select MFD_SYSCON
+	help
+	  This driver supports the NCP6335D buck converter, which supplies
+	  the application processors on boards with the MSM8939.
+
 config REGULATOR_FAN53555
 	tristate "Fairchild FAN53555 Regulator"
 	depends on I2C
